@@ -155,8 +155,10 @@ class ReplayBuffer:
         clip_ends: torch.Tensor,
         horizon: int,
         teleop_task: bool | None = None,
+        frame_sampling_bin_ids: torch.Tensor | None = None,
+        bin_sampling_weights: torch.Tensor | None = None,
     ):
-        """Sample uniformly from every replay entry that can support a full imagined rollout."""
+        """Sample replay entries that can support a full imagined rollout."""
         if self.size == 0:
             raise RuntimeError("Cannot sample an empty replay buffer.")
         ages = torch.arange(self.size, device=self.device)
@@ -180,7 +182,12 @@ class ReplayBuffer:
                 f"horizon={horizon}, replay_entries={eligible_count}, "
                 f"maximum_remaining_frames={remaining}."
             )
-        selected = torch.randint(0, valid_count, (batch_size,), device=self.device)
+        if frame_sampling_bin_ids is None or bin_sampling_weights is None:
+            selected = torch.randint(0, valid_count, (batch_size,), device=self.device)
+        else:
+            valid_frames = frames[valid_entries[:, 0], valid_entries[:, 1]]
+            weights = bin_sampling_weights[frame_sampling_bin_ids[valid_frames]].clamp_min(1.0e-8)
+            selected = torch.multinomial(weights, batch_size, replacement=True)
         entries = valid_entries[selected]
         start, history = self._gather_starts(entries[:, 0], entries[:, 1], history_length)
         valid_ratio = valid_count / max(eligible_count, 1)

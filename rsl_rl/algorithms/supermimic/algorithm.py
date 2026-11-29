@@ -420,6 +420,10 @@ class SuperMimicAlgorithm:
         collected = 0
         valid_candidates = 0
         total_candidates = 0
+        use_allocation_weights = (
+            teleop_task is not True
+            and bool(getattr(self.motion, "sampling_allocation_enabled", False))
+        )
         for _ in range(8):
             start, history = self.replay.sample_starts(2 * batch_size, self.history_length)
             frame = start["f"]
@@ -431,7 +435,16 @@ class SuperMimicAlgorithm:
                 valid &= eligible
             valid_candidates += int(valid.sum())
             total_candidates += int(eligible.sum())
-            ids = valid.nonzero(as_tuple=False).squeeze(-1)[: batch_size - collected]
+            remaining = batch_size - collected
+            if use_allocation_weights:
+                weights = self.motion.imagination_start_weights(frame).clamp_min(1.0e-8)
+                uniform = torch.rand_like(weights).clamp_(1.0e-8, 1.0 - 1.0e-8)
+                score = weights.log() - (-uniform.log()).log()
+                score.masked_fill_(~valid, -torch.inf)
+                selected_count = min(remaining, int(valid.sum()))
+                ids = torch.topk(score, selected_count).indices
+            else:
+                ids = valid.nonzero(as_tuple=False).squeeze(-1)[:remaining]
             if ids.numel() == 0:
                 continue
             starts.append({key: value[ids] for key, value in start.items()})
@@ -447,6 +460,16 @@ class SuperMimicAlgorithm:
                 self.motion.clip_ends,
                 self.horizon,
                 teleop_task=teleop_task,
+                frame_sampling_bin_ids=(
+                    self.motion.learning_progress_sampler.frame_bin_ids
+                    if use_allocation_weights
+                    else None
+                ),
+                bin_sampling_weights=(
+                    self.motion.imagination_bin_start_weights()
+                    if use_allocation_weights
+                    else None
+                ),
             )
             starts.append(start)
             histories.append(history)

@@ -784,6 +784,7 @@ class SuperMimicRunner:
         try:
             for iteration in range(start_iteration, final_iteration):
                 learning_rate = self.algorithm.set_learning_rate(iteration)
+                self.motion.update_sampling_allocation(iteration)
                 step_accumulator += 1.0 / float(self.algorithm_cfg["update_to_data_ratio"])
                 collect_steps = int(step_accumulator)
                 step_accumulator -= collect_steps
