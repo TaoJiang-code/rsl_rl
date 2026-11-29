@@ -161,6 +161,25 @@ class SuperMimicRunner:
         actuator_delay_groups = (
             () if context_layout is None else context_layout.actuator_delay_names
         )
+        actuator_delay_resample_ranges = tuple(
+            (
+                (
+                    int(self.unwrapped.scene["robot"].actuators[name].cfg.min_delay),
+                    int(self.unwrapped.scene["robot"].actuators[name].cfg.max_delay),
+                    max(
+                        int(self.unwrapped.scene["robot"].actuators[name].cfg.max_delay),
+                        1,
+                    ),
+                )
+                if getattr(
+                    self.unwrapped.scene["robot"].actuators[name].cfg,
+                    "resample_each_control_step",
+                    False,
+                )
+                else None
+            )
+            for name in actuator_delay_groups
+        )
         self.robot_spec = SuperMimicRobotSpec(
             num_joints=len(self.motion.cfg.joint_names),
             num_tracked_bodies=len(self.motion.cfg.tracked_body_names),
@@ -299,6 +318,20 @@ class SuperMimicRunner:
         action_scale = torch.as_tensor(self.action_term._scale).detach().float()
         if action_scale.ndim > 1:
             action_scale = action_scale[0]
+        observation_noise = None
+        policy_observation_cfg = self.unwrapped.cfg.observations.policy
+        proprioception_noise_cfg = getattr(
+            policy_observation_cfg.proprioception, "noise", None
+        )
+        if policy_observation_cfg.enable_corruption and proprioception_noise_cfg is not None:
+            noise_min = torch.as_tensor(proprioception_noise_cfg.n_min).flatten().float()
+            noise_max = torch.as_tensor(proprioception_noise_cfg.n_max).flatten().float()
+            if noise_min.numel() == 1:
+                noise_min = noise_min.expand(self.robot_spec.observation_dim)
+                noise_max = noise_max.expand(self.robot_spec.observation_dim)
+            if not torch.allclose(noise_min, -noise_max):
+                raise ValueError("SuperMimic currently requires symmetric observation noise bounds.")
+            observation_noise = noise_max
         self.mdp = SuperMimicMDP(
             kinematics,
             self.motion,
@@ -312,6 +345,8 @@ class SuperMimicRunner:
             regularization_cfg=regularization_reward_cfg,
             self_collision_body_pairs=self_collision_body_pairs,
             action_scale=action_scale.flatten(),
+            observation_noise=observation_noise,
+            actuator_delay_resample_ranges=actuator_delay_resample_ranges,
         )
         self.algorithm_cfg["recovery_window_steps"] = max(
             1, round(self.motion.cfg.recovery_window_s / self.unwrapped.step_dt)
@@ -353,6 +388,21 @@ class SuperMimicRunner:
                 "[INFO] SuperMimic delayed actuator groups: "
                 f"{', '.join(actuator_delay_groups)}; world model uses previous_action."
             )
+            control_step_delay = next(
+                (value for value in actuator_delay_resample_ranges if value is not None),
+                None,
+            )
+            if control_step_delay is not None:
+                minimum, maximum, _ = control_step_delay
+                print(
+                    "[INFO] SuperMimic shared action delay: "
+                    f"{minimum}-{maximum} physics steps "
+                    f"({minimum * self.unwrapped.physics_dt * 1000.0:.1f}-"
+                    f"{maximum * self.unwrapped.physics_dt * 1000.0:.1f} ms), "
+                    "resampled every control step."
+                )
+        if observation_noise is not None:
+            print("[INFO] SuperMimic policy observation noise enabled from environment config.")
         self.writer = None
         self._csv_file = None
         self._csv_writer = None
@@ -418,6 +468,8 @@ class SuperMimicRunner:
             layout = self.unwrapped.supermimic_context_layout
             if layout is not None:
                 context[:, layout.push_velocity] = transition_info["push_velocity"]
+                if layout.actuator_delay_names:
+                    context[:, layout.actuator_delay] = transition_info["actuator_delay"]
             terminated = transition_info["terminated"].bool()
             time_outs = transition_info["time_outs"].bool()
             transition = {

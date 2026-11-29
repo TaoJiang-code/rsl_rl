@@ -348,6 +348,23 @@ def test_full_physics_context_spec_and_recovery_expiry():
     torch.testing.assert_close(updated[:, 7], torch.tensor([1.0, 0.0, 0.0]))
 
 
+def test_control_step_delays_are_resampled_and_shared_across_actuator_groups():
+    mdp = SuperMimicMDP.__new__(SuperMimicMDP)
+    mdp.context_layout = SimpleNamespace(
+        actuator_delay=slice(0, 2),
+        push_velocity=None,
+    )
+    mdp.actuator_delay_resample_ranges = ((1, 4, 4), (1, 4, 4))
+    context = torch.zeros(512, 2)
+
+    updated = mdp.advance_context(context)
+
+    torch.testing.assert_close(updated[:, 0], updated[:, 1])
+    assert torch.all(updated >= 0.25)
+    assert torch.all(updated <= 1.0)
+    torch.testing.assert_close(updated * 4.0, torch.round(updated * 4.0))
+
+
 def test_delayed_actuator_spec_and_world_model_inputs_include_previous_action():
     spec = SuperMimicRobotSpec(
         num_joints=2,

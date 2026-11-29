@@ -217,6 +217,8 @@ class SuperMimicMDP:
         regularization_cfg: RewardConfig | None = None,
         self_collision_body_pairs: tuple[tuple[str, str], ...] = (),
         action_scale: torch.Tensor | None = None,
+        observation_noise: torch.Tensor | None = None,
+        actuator_delay_resample_ranges: tuple[tuple[int, int, int] | None, ...] = (),
     ):
         self.kinematics = kinematics
         self.motion = motion
@@ -255,7 +257,7 @@ class SuperMimicMDP:
             if action_scale is None
             else action_scale.to(device=device, dtype=torch.float32)
         )
-        self.obs_noise = torch.cat(
+        default_observation_noise = torch.cat(
             (
                 torch.full((robot_spec.num_joints,), 0.01),
                 torch.full((robot_spec.num_joints,), 0.5),
@@ -264,7 +266,24 @@ class SuperMimicMDP:
                 torch.zeros(robot_spec.num_joints),
                 torch.full((6,), 0.05),
             )
+        )
+        self.obs_noise = (
+            default_observation_noise
+            if observation_noise is None
+            else observation_noise.detach().flatten().float()
         ).to(device)
+        if self.obs_noise.numel() != robot_spec.observation_dim:
+            raise ValueError(
+                f"SuperMimic observation noise has {self.obs_noise.numel()} entries, "
+                f"expected {robot_spec.observation_dim}."
+            )
+        if actuator_delay_resample_ranges and (
+            len(actuator_delay_resample_ranges) != len(robot_spec.actuator_delay_groups)
+        ):
+            raise ValueError(
+                "Actuator delay resample ranges must match the delayed actuator groups."
+            )
+        self.actuator_delay_resample_ranges = actuator_delay_resample_ranges
 
     def goal(self, frame: torch.Tensor, count: int) -> torch.Tensor:
         return self.motion.goal(frame, count)
@@ -583,6 +602,27 @@ class SuperMimicMDP:
         if push_velocity is not None:
             # A velocity impulse is instantaneous. It affects only the transition carrying it.
             updated[..., push_velocity] = 0.0
+        delay_slice = getattr(self.context_layout, "actuator_delay", None)
+        if delay_slice is not None:
+            sampled_delay = None
+            sampled_range = None
+            for index, delay_range in enumerate(self.actuator_delay_resample_ranges):
+                if delay_range is None:
+                    continue
+                minimum, maximum, normalizer = delay_range
+                if sampled_range is not None and delay_range != sampled_range:
+                    raise ValueError(
+                        "Control-step actuator delay groups must share one delay range."
+                    )
+                if sampled_delay is None:
+                    sampled_range = delay_range
+                    sampled_delay = torch.randint(
+                        minimum,
+                        maximum + 1,
+                        updated.shape[:-1],
+                        device=updated.device,
+                    )
+                updated[..., delay_slice.start + index] = sampled_delay / float(normalizer)
         if episode_step is not None and recovery_window_steps is not None:
             active = updated[..., self.context_layout.recovery_active].squeeze(-1)
             active = active * (episode_step < recovery_window_steps).to(active.dtype)
