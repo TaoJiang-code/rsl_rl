@@ -45,6 +45,24 @@ class SuperMimicAlgorithm:
         )
         self.world_model_window = int(cfg["world_model_window"])
         self.base_learning_rate = float(cfg["learning_rate"])
+        self.policy_learning_rate_multiplier = float(
+            cfg.get("policy_learning_rate_multiplier", 1.0)
+        )
+        self.policy_learning_rate_decay_return = float(
+            cfg.get("policy_learning_rate_decay_return", 0.0)
+        )
+        self.policy_learning_rate_decay_iterations = int(
+            cfg.get("policy_learning_rate_decay_iterations", 0)
+        )
+        self.policy_learning_rate_decay_deadline = int(
+            cfg.get("policy_learning_rate_decay_deadline", 0)
+        )
+        self.policy_learning_rate_decay_at: int | None = None
+        self.current_world_model_learning_rate = self.base_learning_rate
+        self.current_actor_learning_rate = (
+            self.base_learning_rate * self.policy_learning_rate_multiplier
+        )
+        self.current_critic_learning_rate = self.base_learning_rate
         self.mixed_tasks = bool(cfg.get("mixed_motion_teleop", False))
         self.structured_world_model = bool(cfg.get("structured_world_model", False))
         self.self_imitation_weight = float(cfg.get("self_imitation_weight", 0.0))
@@ -127,20 +145,22 @@ class SuperMimicAlgorithm:
         self.world_model_optimizer = torch.optim.Adam(
             self.world_model.parameters(), **optimizer_kwargs
         )
+        policy_optimizer_kwargs = dict(optimizer_kwargs)
+        policy_optimizer_kwargs["lr"] = self.current_actor_learning_rate
         if self.mixed_tasks:
             self.policy_optimizer = torch.optim.Adam(
                 chain(self.policy.encoder.parameters(), self.policy.decoder.parameters()),
                 betas=(0.9, 0.95),
-                **optimizer_kwargs,
+                **policy_optimizer_kwargs,
             )
             self.teleop_optimizer = torch.optim.Adam(
                 self.policy.teleop_encoder.parameters(),
                 betas=(0.9, 0.95),
-                **optimizer_kwargs,
+                **policy_optimizer_kwargs,
             )
         else:
             self.policy_optimizer = torch.optim.Adam(
-                self.policy.parameters(), betas=(0.9, 0.95), **optimizer_kwargs
+                self.policy.parameters(), betas=(0.9, 0.95), **policy_optimizer_kwargs
             )
             self.teleop_optimizer = None
         self.critic_optimizer = torch.optim.Adam(
@@ -279,6 +299,52 @@ class SuperMimicAlgorithm:
         cosine = 0.5 * (1 + math.cos(math.pi * iteration / decay_iterations))
         return self.base_learning_rate * (minimum_ratio + (1 - minimum_ratio) * cosine)
 
+    def policy_learning_rate_multiplier_at(self, iteration: int) -> float:
+        initial = self.policy_learning_rate_multiplier
+        if initial == 1.0:
+            return 1.0
+        if (
+            self.policy_learning_rate_decay_at is None
+            and self.policy_learning_rate_decay_deadline > 0
+            and iteration >= self.policy_learning_rate_decay_deadline
+        ):
+            self.policy_learning_rate_decay_at = self.policy_learning_rate_decay_deadline
+            print(
+                "[INFO] SuperMimic actor LR multiplier decay reached its deadline: "
+                f"iteration {self.policy_learning_rate_decay_at}, {initial:g}x -> 1x over "
+                f"{self.policy_learning_rate_decay_iterations} iterations.",
+                flush=True,
+            )
+        if self.policy_learning_rate_decay_at is None:
+            return initial
+        length = max(self.policy_learning_rate_decay_iterations, 1)
+        progress = min(
+            1.0,
+            max(0.0, (iteration - self.policy_learning_rate_decay_at) / length),
+        )
+        return initial + (1.0 - initial) * progress
+
+    def maybe_trigger_policy_learning_rate_decay(
+        self, iteration: int, normalized_return: float
+    ) -> bool:
+        if (
+            self.policy_learning_rate_multiplier == 1.0
+            or self.policy_learning_rate_decay_at is not None
+            or self.policy_learning_rate_decay_return <= 0.0
+            or not math.isfinite(normalized_return)
+            or normalized_return < self.policy_learning_rate_decay_return
+        ):
+            return False
+        self.policy_learning_rate_decay_at = int(iteration)
+        print(
+            "[INFO] SuperMimic actor LR multiplier decay triggered by normalized return: "
+            f"{normalized_return:.3f} >= {self.policy_learning_rate_decay_return:.3f} "
+            f"at iteration {iteration}, {self.policy_learning_rate_multiplier:g}x -> 1x over "
+            f"{self.policy_learning_rate_decay_iterations} iterations.",
+            flush=True,
+        )
+        return True
+
     @property
     def in_velocity_warmup(self) -> bool:
         return self.mixed_tasks and self.velocity_warmup_completed < int(
@@ -292,16 +358,26 @@ class SuperMimicAlgorithm:
         return "velocity_warmup" if self.in_velocity_warmup else "joint"
 
     def set_learning_rate(self, iteration: int) -> float:
-        learning_rate = self.learning_rate(iteration)
-        optimizers = [self.world_model_optimizer, self.policy_optimizer, self.critic_optimizer]
-        if self.teleop_optimizer is not None:
-            optimizers.append(self.teleop_optimizer)
+        base_learning_rate = self.learning_rate(iteration)
+        actor_learning_rate = (
+            base_learning_rate * self.policy_learning_rate_multiplier_at(iteration)
+        )
+        base_optimizers = [self.world_model_optimizer, self.critic_optimizer]
         if self.velocity_critic_optimizer is not None:
-            optimizers.append(self.velocity_critic_optimizer)
-        for optimizer in optimizers:
+            base_optimizers.append(self.velocity_critic_optimizer)
+        for optimizer in base_optimizers:
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate
-        return learning_rate
+                group["lr"] = base_learning_rate
+        actor_optimizers = [self.policy_optimizer]
+        if self.teleop_optimizer is not None:
+            actor_optimizers.append(self.teleop_optimizer)
+        for optimizer in actor_optimizers:
+            for group in optimizer.param_groups:
+                group["lr"] = actor_learning_rate
+        self.current_world_model_learning_rate = base_learning_rate
+        self.current_actor_learning_rate = actor_learning_rate
+        self.current_critic_learning_rate = base_learning_rate
+        return base_learning_rate
 
     @torch.no_grad()
     def update_normalizers(
@@ -1890,6 +1966,7 @@ class SuperMimicAlgorithm:
             "policy": inference_policy.state_dict(),
             "policy_online": self.policy.state_dict(),
             "policy_ema_updates": self.policy_ema_updates,
+            "policy_learning_rate_decay_at": self.policy_learning_rate_decay_at,
             "critic": self.critic.state_dict(),
             "world_model_optimizer": self.world_model_optimizer.state_dict(),
             "policy_optimizer": self.policy_optimizer.state_dict(),
@@ -2014,6 +2091,9 @@ class SuperMimicAlgorithm:
         if self.policy_ema is not None:
             self.policy_ema.load_state_dict(state.get("policy", self.policy.state_dict()))
             self.policy_ema_updates = int(state.get("policy_ema_updates", 1))
+        self.policy_learning_rate_decay_at = state.get(
+            "policy_learning_rate_decay_at"
+        )
         self.critic.load_state_dict(state["critic"])
         if self.mixed_tasks:
             self.velocity_critic.load_state_dict(state["velocity_critic"])

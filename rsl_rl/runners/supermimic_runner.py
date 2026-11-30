@@ -34,6 +34,9 @@ _TENSORBOARD_TAGS = {
     "motion_critic_loss": "Loss/motion_critic_loss",
     "velocity_critic_loss": "Loss/velocity_critic_loss",
     "learning_rate": "Loss/learning_rate",
+    "world_model_learning_rate": "Loss/world_model_learning_rate",
+    "actor_learning_rate": "Loss/actor_learning_rate",
+    "critic_learning_rate": "Loss/critic_learning_rate",
     "sim_reward": "Train/sim_reward",
     "sim_motion_reward": "Train/sim_motion_reward",
     "sim_teleop_reward": "Train/sim_teleop_reward",
@@ -604,6 +607,9 @@ class SuperMimicRunner:
             "sampling_mean_tracking_error",
             "iterations_per_second",
             "learning_rate",
+            "world_model_learning_rate",
+            "actor_learning_rate",
+            "critic_learning_rate",
         ]
         if self.mixed_tasks:
             columns[5:5] = [
@@ -658,7 +664,13 @@ class SuperMimicRunner:
             "termination_fraction": termination_fraction,
             "iterations_per_second": int(self.algorithm_cfg["log_interval"]) / interval_elapsed,
             "learning_rate": learning_rate,
+            "world_model_learning_rate": self.algorithm.current_world_model_learning_rate,
+            "actor_learning_rate": self.algorithm.current_actor_learning_rate,
+            "critic_learning_rate": self.algorithm.current_critic_learning_rate,
         }
+        self.algorithm.maybe_trigger_policy_learning_rate_decay(
+            iteration, row["normalized_return"]
+        )
         if self.mixed_tasks:
             row.update(
                 {
@@ -709,7 +721,9 @@ class SuperMimicRunner:
             f"v {row['critic_loss']:.4f} imag_r {row['imagined_reward']:.3f} "
             f"surv {row['imagined_survival']:.3f} | sim_r {row['sim_reward']:.3f} "
             f"ep_len {row['episode_length']:.1f} ep_ret {row['normalized_return']:.3f} "
-            f"term {termination_fraction:.2f} | {row['iterations_per_second']:.2f} it/s",
+            f"term {termination_fraction:.2f} | lr wm {row['world_model_learning_rate']:.2e} "
+            f"actor {row['actor_learning_rate']:.2e} | "
+            f"{row['iterations_per_second']:.2f} it/s",
             flush=True,
         )
 
