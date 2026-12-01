@@ -416,12 +416,21 @@ class SuperMimicRunner:
         self.writer = None
         self._csv_file = None
         self._csv_writer = None
+        self._real_observation = None
 
     def add_git_repo_to_log(self, repo_file_path: str) -> None:
         self.git_status_repos.append(repo_file_path)
 
     @torch.no_grad()
     def _collect(self, steps: int, statistics: _DeviceMetricAccumulator) -> None:
+        # IsaacLab already evaluates the policy observation from the real rigid-body
+        # state. Reuse it here; rebuilding it through the differentiable URDF FK is
+        # only needed inside imagined rollouts and is prohibitively expensive during
+        # simulator collection, especially for replay warmup.
+        if self._real_observation is None:
+            real_observation, _ = self.env.get_observations()
+        else:
+            real_observation = self._real_observation
         for _ in range(steps):
             state_flat = self.unwrapped.supermimic_state().clone()
             state = unflatten_state(state_flat)
@@ -431,15 +440,7 @@ class SuperMimicRunner:
             episode_step = self.unwrapped.episode_length_buf.clone()
             reference_yaw_rotation = self.motion.reference_yaw_rotation.clone()
             reference_translation = self.motion.reference_translation.clone()
-            observation = self.mdp.add_noise(
-                self.mdp.observation(
-                    state,
-                    previous_action,
-                    context,
-                    frame,
-                    reference_yaw_rotation=reference_yaw_rotation,
-                )
-            )
+            observation = self.mdp.add_noise(real_observation)
             fresh = episode_step == 0
             shifted = torch.cat((self.observation_history[:, 1:], observation[:, None]), 1)
             repeated = observation[:, None].expand_as(self.observation_history)
@@ -471,7 +472,7 @@ class SuperMimicRunner:
                 -float(self.cfg["clip_actions"]),
                 float(self.cfg["clip_actions"]),
             )
-            _, reward, done, extras = self.env.step(action)
+            real_observation, reward, done, extras = self.env.step(action)
             transition_info = extras.get("supermimic")
             if transition_info is None:
                 raise RuntimeError("SuperMimic environment did not expose its pre-reset transition state.")
@@ -571,6 +572,7 @@ class SuperMimicRunner:
                 (terminated & done_mask).float().sum(),
                 done_count,
             )
+        self._real_observation = real_observation
 
     def _open_logging(self, resume: bool) -> None:
         from torch.utils.tensorboard import SummaryWriter
@@ -763,7 +765,16 @@ class SuperMimicRunner:
             self.device,
         )
         print(f"[INFO] Filling SuperMimic replay with {warmup_steps} simulator steps.")
-        self._collect(warmup_steps, stats)
+        warmup_chunk = min(16, warmup_steps)
+        warmup_filled = 0
+        while warmup_filled < warmup_steps:
+            collect_steps = min(warmup_chunk, warmup_steps - warmup_filled)
+            self._collect(collect_steps, stats)
+            warmup_filled += collect_steps
+            print(
+                f"[INFO] SuperMimic replay warmup: {warmup_filled}/{warmup_steps}",
+                flush=True,
+            )
         self._open_logging(resume=self.current_learning_iteration > 0)
 
         aggregate = _DeviceMetricAccumulator(
