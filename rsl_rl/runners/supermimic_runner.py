@@ -188,6 +188,7 @@ class SuperMimicRunner:
             num_tracked_bodies=len(self.motion.cfg.tracked_body_names),
             context_dim_override=initial_context.shape[-1],
             actuator_delay_groups=actuator_delay_groups,
+            observation_error_dim=self.motion.keypoint_error_dim,
         )
         if self.action_term.action_dim != self.robot_spec.num_joints:
             raise ValueError(
@@ -350,6 +351,7 @@ class SuperMimicRunner:
             action_scale=action_scale.flatten(),
             observation_noise=observation_noise,
             actuator_delay_resample_ranges=actuator_delay_resample_ranges,
+            keypoint_error_body_names=tuple(self.motion.cfg.keypoint_error_body_names),
         )
         self.algorithm_cfg["recovery_window_steps"] = max(
             1, round(self.motion.cfg.recovery_window_s / self.unwrapped.step_dt)
@@ -379,6 +381,11 @@ class SuperMimicRunner:
         )
         print(f"[INFO] SuperMimic robot spec: {self.robot_spec.to_dict()}")
         print(f"[INFO] SuperMimic physics context dimension: {self.robot_spec.context_dim}")
+        if self.robot_spec.observation_error_dim:
+            print(
+                "[INFO] SuperMimic keypoint tracking error: 27-D wrist/ankle pose + "
+                "torso-as-head orientation; decoder uses the newest step only."
+            )
         if self.mixed_tasks:
             print(
                 "[INFO] SuperMimic initial mixed allocation: "

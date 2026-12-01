@@ -13,6 +13,7 @@ from .rotations import (
     mat_to_quat,
     quat_to_mat,
     rot_angle_sq,
+    so3_log,
     yaw_mat,
 )
 
@@ -27,6 +28,7 @@ class SuperMimicRobotSpec:
     num_tracked_bodies: int
     context_dim_override: int | None = None
     actuator_delay_groups: tuple[str, ...] = ()
+    observation_error_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_joints <= 0:
@@ -35,6 +37,8 @@ class SuperMimicRobotSpec:
             raise ValueError("SuperMimic requires at least one tracked body.")
         if self.context_dim_override is not None and self.context_dim_override <= 0:
             raise ValueError("SuperMimic context dimension must be positive.")
+        if self.observation_error_dim < 0:
+            raise ValueError("SuperMimic observation error dimension must be non-negative.")
 
     @property
     def state_dim(self) -> int:
@@ -42,7 +46,7 @@ class SuperMimicRobotSpec:
 
     @property
     def observation_dim(self) -> int:
-        return 12 + 3 * self.num_joints
+        return 12 + 3 * self.num_joints + self.observation_error_dim
 
     @property
     def context_dim(self) -> int:
@@ -88,6 +92,8 @@ class SuperMimicRobotSpec:
             value["context_dim"] = self.context_dim_override
         if self.actuator_delay_groups:
             value["actuator_delay_groups"] = list(self.actuator_delay_groups)
+        if self.observation_error_dim:
+            value["observation_error_dim"] = self.observation_error_dim
         return value
 
     @classmethod
@@ -99,6 +105,7 @@ class SuperMimicRobotSpec:
                 int(value["context_dim"]) if "context_dim" in value else None
             ),
             actuator_delay_groups=tuple(value.get("actuator_delay_groups", ())),
+            observation_error_dim=int(value.get("observation_error_dim", 0)),
         )
 
 
@@ -219,6 +226,7 @@ class SuperMimicMDP:
         action_scale: torch.Tensor | None = None,
         observation_noise: torch.Tensor | None = None,
         actuator_delay_resample_ranges: tuple[tuple[int, int, int] | None, ...] = (),
+        keypoint_error_body_names: tuple[str, ...] = (),
     ):
         self.kinematics = kinematics
         self.motion = motion
@@ -230,6 +238,22 @@ class SuperMimicMDP:
         self.cfg = cfg
         self.regularization_cfg = regularization_cfg or cfg
         tracked_body_names = tuple(motion.cfg.tracked_body_names)
+        missing_keypoints = set(keypoint_error_body_names).difference(tracked_body_names)
+        if missing_keypoints:
+            raise ValueError(
+                f"SuperMimic keypoint-error bodies are not tracked: {sorted(missing_keypoints)}."
+            )
+        if keypoint_error_body_names and (
+            len(keypoint_error_body_names) != 5 or robot_spec.observation_error_dim != 27
+        ):
+            raise ValueError(
+                "SuperMimic keypoint errors require five ordered bodies and a 27-D error block."
+            )
+        if not keypoint_error_body_names and robot_spec.observation_error_dim:
+            raise ValueError("An observation error dimension requires keypoint-error bodies.")
+        self.keypoint_error_body_ids = tuple(
+            tracked_body_names.index(name) for name in keypoint_error_body_names
+        )
         missing = set(end_effector_body_names).difference(tracked_body_names)
         if missing:
             raise ValueError(f"SuperMimic termination bodies are not tracked: {sorted(missing)}.")
@@ -265,6 +289,8 @@ class SuperMimicMDP:
                 torch.full((3,), 0.05),
                 torch.zeros(robot_spec.num_joints),
                 torch.full((6,), 0.05),
+                torch.full((12,), 0.01) if robot_spec.observation_error_dim else torch.empty(0),
+                torch.full((15,), 0.05) if robot_spec.observation_error_dim else torch.empty(0),
             )
         )
         self.obs_noise = (
@@ -321,7 +347,7 @@ class SuperMimicMDP:
         frame,
         reference_yaw_rotation: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        _, rotation, _, w, q, qd = state
+        p, rotation, v, w, q, qd = state
         rotation_t = rotation.transpose(-1, -2)
         calibration_slice = (
             slice(1, 1 + self.robot_spec.num_joints)
@@ -336,7 +362,7 @@ class SuperMimicMDP:
         if reference_yaw_rotation is not None:
             reference_rotation = mat33_mul(reference_yaw_rotation, reference_rotation)
         relative_reference = mat_to_6d(mat33_mul(rotation_t, reference_rotation))
-        return torch.cat(
+        observation = torch.cat(
             (
                 q - self.default_joint_position - calibration,
                 qd,
@@ -347,6 +373,38 @@ class SuperMimicMDP:
             ),
             -1,
         )
+        if not self.keypoint_error_body_ids:
+            return observation
+        body_p, body_r, _, _ = self.kinematics.forward(p, rotation, v, w, q, qd)
+        ids = self.keypoint_error_body_ids
+        body_p = body_p[..., ids, :]
+        body_r = body_r[..., ids, :, :]
+        heading_t = yaw_mat(rotation).transpose(-1, -2)
+        robot_local_p = mat33_vec(heading_t.unsqueeze(-3), body_p - p.unsqueeze(-2))
+        robot_local_r = mat33_mul(heading_t.unsqueeze(-3), body_r)
+
+        reference_root_p = self.motion.body_pos_w[frame, 0]
+        reference_root_r = quat_to_mat(self.motion.body_quat_w[frame, 0])
+        reference_body_p = self.motion.body_pos_w[frame][..., ids, :]
+        reference_body_r = quat_to_mat(self.motion.body_quat_w[frame][..., ids, :])
+        reference_heading_t = yaw_mat(reference_root_r).transpose(-1, -2)
+        reference_local_p = mat33_vec(
+            reference_heading_t.unsqueeze(-3),
+            reference_body_p - reference_root_p.unsqueeze(-2),
+        )
+        reference_local_r = mat33_mul(reference_heading_t.unsqueeze(-3), reference_body_r)
+        orientation_error = so3_log(
+            mat33_mul(reference_local_r.transpose(-1, -2), robot_local_r)
+        )
+        keypoint_error = torch.cat(
+            (
+                (robot_local_p[..., 1:, :] - reference_local_p[..., 1:, :]).flatten(-2),
+                orientation_error[..., 1:, :].flatten(-2),
+                orientation_error[..., 0, :],
+            ),
+            dim=-1,
+        )
+        return torch.cat((observation, keypoint_error), dim=-1)
 
     def add_noise(self, observation: torch.Tensor) -> torch.Tensor:
         return observation + (2 * torch.rand_like(observation) - 1) * self.obs_noise

@@ -55,6 +55,11 @@ def export_supermimic_policy(
     actual = (policy.obs_dim, policy.goal_dim, policy.action_dim)
     if actual != expected:
         raise ValueError(f"Policy dimensions {actual} do not match robot spec dimensions {expected}.")
+    if policy.observation_error_dim != robot_spec.observation_error_dim:
+        raise ValueError(
+            "Policy and robot spec use different observation error dimensions: "
+            f"{policy.observation_error_dim} != {robot_spec.observation_error_dim}."
+        )
     if interface == "teleop" and (
         policy.teleop_encoder is None
         or policy.teleop_goal_norm is None
@@ -114,6 +119,15 @@ def export_supermimic_policy(
             "projected_gravity:3",
             f"previous_action:{robot_spec.num_joints}",
             "relative_reference_root_orientation_6d:6",
+            *(
+                [
+                    "latest_only_wrist_ankle_position_error_heading_local:4x3",
+                    "latest_only_wrist_ankle_orientation_error_rotvec:4x3",
+                    "latest_only_torso_as_head_orientation_error_rotvec:3",
+                ]
+                if robot_spec.observation_error_dim
+                else []
+            ),
         ],
         "goal_layout": (
             [

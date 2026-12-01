@@ -184,6 +184,97 @@ def test_q1_robot_spec_dimensions():
         torch.testing.assert_close(actual, expected)
 
 
+def test_keypoint_error_spec_and_policy_use_only_latest_error():
+    spec = SuperMimicRobotSpec(
+        num_joints=2,
+        num_tracked_bodies=5,
+        observation_error_dim=27,
+    )
+    assert spec.observation_dim == 45
+    assert SuperMimicRobotSpec.from_dict(spec.to_dict()) == spec
+
+    policy = Policy(
+        obs_dim=spec.observation_dim,
+        goal_dim=8,
+        action_dim=2,
+        history_length=3,
+        observation_error_dim=spec.observation_error_dim,
+    ).eval()
+    expected_decoder_input = 32 + (spec.observation_dim - 27) * 3 + 27
+    assert policy.decoder[0].in_features == expected_decoder_input
+
+    history = torch.randn(4, 3, spec.observation_dim)
+    changed_old_errors = history.clone()
+    changed_old_errors[:, :-1, -27:] += 100.0
+    latent = torch.randn(4, 32)
+    torch.testing.assert_close(
+        policy.decode(history, latent),
+        policy.decode(changed_old_errors, latent),
+    )
+
+
+def test_keypoint_error_layout_matches_wrist_ankle_and_torso_orientation():
+    tracked = ("base", "torso", "left_wrist", "right_wrist", "left_ankle", "right_ankle")
+    keypoints = tracked[1:]
+    reference_positions = torch.tensor(
+        [[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.2, 0.3, 0.8],
+            [0.2, -0.3, 0.8],
+            [0.0, 0.1, 0.0],
+            [0.0, -0.1, 0.0],
+        ]]
+    )
+    reference_rotations = torch.eye(3).expand(1, len(tracked), -1, -1).clone()
+    robot_positions = reference_positions.clone()
+    robot_positions[:, 2, 0] += 0.1
+    robot_rotations = reference_rotations.clone()
+    robot_rotations[:, 1] = so3_exp(torch.tensor([[0.0, 0.0, 0.2]]))
+
+    class FakeKinematics:
+        def forward(self, *_):
+            zeros = torch.zeros_like(robot_positions)
+            return robot_positions, robot_rotations, zeros, zeros
+
+    class FakeMotion:
+        cfg = SimpleNamespace(tracked_body_names=tracked)
+        body_pos_w = reference_positions
+        body_quat_w = torch.zeros(1, len(tracked), 4)
+        body_quat_w[..., 0] = 1.0
+
+        def gather_command_motion(self, key, frame):
+            return getattr(self, key)[frame]
+
+    spec = SuperMimicRobotSpec(1, len(tracked), observation_error_dim=27)
+    mdp = SuperMimicMDP(
+        FakeKinematics(),
+        FakeMotion(),
+        default_joint_position=torch.zeros(1),
+        soft_limits=torch.tensor([[-1.0, 1.0]]),
+        robot_spec=spec,
+        keypoint_error_body_names=keypoints,
+    )
+    state = (
+        torch.zeros(1, 3),
+        torch.eye(3).unsqueeze(0),
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        torch.zeros(1, 1),
+        torch.zeros(1, 1),
+    )
+    observation = mdp.observation(
+        state,
+        previous_action=torch.zeros(1, 1),
+        context=torch.zeros(1, spec.context_dim),
+        frame=torch.zeros(1, dtype=torch.long),
+    )
+    error = observation[:, -27:]
+    torch.testing.assert_close(error[:, :3], torch.tensor([[0.1, 0.0, 0.0]]))
+    torch.testing.assert_close(error[:, 3:24], torch.zeros(1, 21), atol=1.0e-6, rtol=0.0)
+    torch.testing.assert_close(error[:, 24:], torch.tensor([[0.0, 0.0, 0.2]]), atol=1.0e-5, rtol=1.0e-5)
+
+
 def test_mixed_policy_and_replay_dimensions():
     assert G1_ROBOT_SPEC.goal_dim(10) == 730
     assert G1_ROBOT_SPEC.teleop_goal_dim(10) == 583

@@ -111,6 +111,7 @@ class SuperMimicAlgorithm:
                 if bool(cfg.get("reference_action_skip", False))
                 else None
             ),
+            observation_error_dim=self.robot_spec.observation_error_dim,
         ).to(device)
         self.critic = Critic(critic_dim).to(device)
         self.recovery_amp = None

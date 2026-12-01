@@ -221,6 +221,7 @@ class Policy(nn.Module):
         latent_dim: int = 32,
         teleop_goal_dim: int | None = None,
         reference_action_skip: tuple[int, torch.Tensor, torch.Tensor] | None = None,
+        observation_error_dim: int = 0,
     ):
         super().__init__()
         self.obs_dim = obs_dim
@@ -228,6 +229,9 @@ class Policy(nn.Module):
         self.action_dim = action_dim
         self.history_length = history_length
         self.teleop_goal_dim = teleop_goal_dim
+        self.observation_error_dim = int(observation_error_dim)
+        if not 0 <= self.observation_error_dim < obs_dim:
+            raise ValueError("Policy observation_error_dim must be in [0, obs_dim).")
         self.motion_reference_action_offset = -1
         if reference_action_skip is not None:
             offset, default_joint_position, action_scale = reference_action_skip
@@ -255,7 +259,15 @@ class Policy(nn.Module):
             if teleop_goal_dim is None
             else mlp(teleop_goal_dim, [2048, 1024, 512, 256], latent_dim)
         )
-        self.decoder = mlp(latent_dim + obs_dim * history_length, [2048, 1024, 512, 256], action_dim)
+        decoder_observation_dim = (
+            (obs_dim - self.observation_error_dim) * history_length
+            + self.observation_error_dim
+        )
+        self.decoder = mlp(
+            latent_dim + decoder_observation_dim,
+            [2048, 1024, 512, 256],
+            action_dim,
+        )
         with torch.no_grad():
             self.decoder[-1].weight.mul_(0.01)
             self.decoder[-1].bias.zero_()
@@ -266,7 +278,18 @@ class Policy(nn.Module):
         )
 
     def _decode(self, observation_history: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
-        observation = self.obs_norm(observation_history).flatten(-2)
+        observation = self.obs_norm(observation_history)
+        if self.observation_error_dim:
+            error = observation[..., -1, -self.observation_error_dim :]
+            observation = torch.cat(
+                (
+                    observation[..., : -self.observation_error_dim].flatten(-2),
+                    error,
+                ),
+                dim=-1,
+            )
+        else:
+            observation = observation.flatten(-2)
         return run_mlp(self.decoder, torch.cat((latent, observation), -1))
 
     def _apply_reference_action_skip(
