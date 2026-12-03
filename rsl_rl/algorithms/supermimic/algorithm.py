@@ -1671,17 +1671,24 @@ class SuperMimicAlgorithm:
                 * switch_action_continuity_loss
             )
 
-            motion_parameters = list(chain(self.policy.encoder.parameters(), self.policy.decoder.parameters()))
-            if self.policy.sparse_encoder is not None:
-                motion_parameters.extend(self.policy.sparse_encoder.parameters())
+            motion_parameters = list(
+                chain(self.policy.encoder.parameters(), self.policy.decoder.parameters())
+            )
+            sparse_parameters = (
+                []
+                if self.policy.sparse_encoder is None
+                else list(self.policy.sparse_encoder.parameters())
+            )
             teleop_parameters = list(self.policy.teleop_encoder.parameters())
             self.policy_optimizer.zero_grad(set_to_none=True)
             self.teleop_optimizer.zero_grad(set_to_none=True)
             (
                 joint_policy_loss
                 + float(self.cfg.get("velocity_alignment_weight", 0.1)) * alignment_loss
-                + self.sparse_alignment_weight * sparse_alignment_loss
             ).backward()
+            # Distillation must not consume the gradient budget of the control policy.
+            if sparse_parameters and self.sparse_alignment_weight > 0.0:
+                (self.sparse_alignment_weight * sparse_alignment_loss).backward()
             if consistency_enabled:
                 gradient_targets = self._value_gradient_targets(
                     states,
@@ -1701,11 +1708,20 @@ class SuperMimicAlgorithm:
                     amp_contexts=contexts[:-1] if self.recovery_amp is not None else None,
                 )
             motion_gradient_norm = nn.utils.clip_grad_norm_(motion_parameters, 1.0)
+            sparse_gradient_norm = (
+                nn.utils.clip_grad_norm_(sparse_parameters, 1.0)
+                if sparse_parameters
+                else torch.zeros((), device=self.device)
+            )
             teleop_gradient_norm = nn.utils.clip_grad_norm_(teleop_parameters, 1.0)
             nn.utils.clip_grad_value_(motion_parameters, 0.1)
+            if sparse_parameters:
+                nn.utils.clip_grad_value_(sparse_parameters, 0.1)
             nn.utils.clip_grad_value_(teleop_parameters, 0.1)
             gradient_norm = torch.maximum(motion_gradient_norm, teleop_gradient_norm)
-            if torch.isfinite(motion_gradient_norm):
+            if torch.isfinite(motion_gradient_norm) and torch.isfinite(
+                sparse_gradient_norm
+            ):
                 self.policy_optimizer.step()
             if torch.isfinite(teleop_gradient_norm):
                 self.teleop_optimizer.step()
@@ -1713,14 +1729,25 @@ class SuperMimicAlgorithm:
                 self.cfg.get("velocity_alignment_weight", 0.1)
             ) * alignment_loss + self.sparse_alignment_weight * sparse_alignment_loss
         else:
-            policy_loss = (
+            primary_policy_loss = (
                 -objective.mean()
                 + self.self_imitation_weight * self_imitation_loss
+            )
+            policy_loss = (
+                primary_policy_loss
                 + self.sparse_alignment_weight * sparse_alignment_loss
             )
             motion_policy_loss = policy_loss
             self.policy_optimizer.zero_grad(set_to_none=True)
-            policy_loss.backward()
+            primary_policy_loss.backward()
+            sparse_parameters = (
+                []
+                if self.policy.sparse_encoder is None
+                else list(self.policy.sparse_encoder.parameters())
+            )
+            # Keep sparse-encoder clipping independent from dense actor clipping.
+            if sparse_parameters and self.sparse_alignment_weight > 0.0:
+                (self.sparse_alignment_weight * sparse_alignment_loss).backward()
             if consistency_enabled:
                 gradient_targets = self._value_gradient_targets(
                     states,
@@ -1735,9 +1762,21 @@ class SuperMimicAlgorithm:
                     amp_previous_states=prior_states if self.recovery_amp is not None else None,
                     amp_contexts=contexts[:-1] if self.recovery_amp is not None else None,
                 )
-            gradient_norm = nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-            nn.utils.clip_grad_value_(self.policy.parameters(), 0.1)
-            if torch.isfinite(gradient_norm):
+            motion_parameters = list(
+                chain(self.policy.encoder.parameters(), self.policy.decoder.parameters())
+            )
+            gradient_norm = nn.utils.clip_grad_norm_(motion_parameters, 1.0)
+            sparse_gradient_norm = (
+                nn.utils.clip_grad_norm_(sparse_parameters, 1.0)
+                if sparse_parameters
+                else torch.zeros((), device=self.device)
+            )
+            nn.utils.clip_grad_value_(motion_parameters, 0.1)
+            if sparse_parameters:
+                nn.utils.clip_grad_value_(sparse_parameters, 0.1)
+            if torch.isfinite(gradient_norm) and torch.isfinite(
+                sparse_gradient_norm
+            ):
                 self.policy_optimizer.step()
         self._update_policy_ema()
         self._requires_grad(self.world_model, True)
