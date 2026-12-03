@@ -68,6 +68,35 @@ def test_state_and_rotation_round_trip():
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
+def test_sparse_reference_encoder_uses_shared_decoder_and_receives_gradients():
+    spec = SuperMimicRobotSpec(29, 14, sparse_goal_dim=51)
+    assert SuperMimicRobotSpec.from_dict(spec.to_dict()) == spec
+    policy = Policy(
+        obs_dim=99,
+        goal_dim=730,
+        action_dim=29,
+        history_length=10,
+        sparse_goal_dim=51,
+    )
+    history = torch.randn(4, 10, 99)
+    dense_goal = torch.randn(4, 730)
+    sparse_goal = torch.randn(4, 51)
+    policy.obs_norm.update(history)
+    policy.goal_norm.update(dense_goal)
+    policy.sparse_goal_norm.update(sparse_goal)
+
+    with torch.no_grad():
+        target_latent = policy.encode_motion(dense_goal)
+    sparse_latent = policy.encode_sparse(sparse_goal)
+    sparse_action = policy.forward_sparse(history, sparse_goal)
+    loss = (sparse_latent - target_latent).square().mean() + sparse_action.square().mean()
+    loss.backward()
+
+    assert sparse_latent.shape == (4, 32)
+    assert sparse_action.shape == (4, 29)
+    assert any(parameter.grad is not None for parameter in policy.sparse_encoder.parameters())
+
+
 def test_fused_small_matrix_ops_match_torch_matmul_and_gradients():
     matrix_a = torch.randn(4, 1, 3, 3, requires_grad=True)
     matrix_b = torch.randn(1, 5, 3, 3, requires_grad=True)

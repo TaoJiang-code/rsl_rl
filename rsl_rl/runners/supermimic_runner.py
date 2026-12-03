@@ -30,6 +30,7 @@ _TENSORBOARD_TAGS = {
     "motion_policy_loss": "Loss/motion_policy_loss",
     "teleop_policy_loss": "Loss/teleop_policy_loss",
     "alignment_loss": "Loss/alignment_loss",
+    "sparse_alignment_loss": "Loss/sparse_alignment_loss",
     "switch_action_continuity_loss": "Loss/switch_action_continuity_loss",
     "motion_critic_loss": "Loss/motion_critic_loss",
     "velocity_critic_loss": "Loss/velocity_critic_loss",
@@ -189,6 +190,7 @@ class SuperMimicRunner:
             context_dim_override=initial_context.shape[-1],
             actuator_delay_groups=actuator_delay_groups,
             observation_error_dim=self.motion.keypoint_error_dim,
+            sparse_goal_dim=self.motion.sparse_reference_dim,
         )
         if self.action_term.action_dim != self.robot_spec.num_joints:
             raise ValueError(
@@ -386,6 +388,11 @@ class SuperMimicRunner:
                 "[INFO] SuperMimic keypoint tracking error: 27-D wrist/ankle pose + "
                 "torso-as-head orientation; decoder uses the newest step only."
             )
+        if self.robot_spec.sparse_goal_dim:
+            print(
+                "[INFO] SuperMimic sparse reference encoder: 51-D single-frame "
+                "pelvis/head/wrist/ankle input -> shared 32-D latent."
+            )
         if self.mixed_tasks:
             print(
                 "[INFO] SuperMimic initial mixed allocation: "
@@ -446,6 +453,11 @@ class SuperMimicRunner:
             repeated = observation[:, None].expand_as(self.observation_history)
             self.observation_history = torch.where(fresh[:, None, None], repeated, shifted)
             goal = self.mdp.goal(frame, int(self.algorithm_cfg["goal_frames"]))
+            sparse_goal = (
+                self.mdp.sparse_goal(frame)
+                if self.robot_spec.sparse_goal_dim
+                else None
+            )
             velocity_command = None
             velocity_time_left = None
             teleop_goal = None
@@ -522,6 +534,7 @@ class SuperMimicRunner:
                 transition,
                 observation,
                 goal,
+                sparse_goal=sparse_goal,
                 teleop_goal=teleop_goal,
                 teleop_task=teleop_task,
             )
@@ -591,6 +604,7 @@ class SuperMimicRunner:
             "critic_loss",
             "imagined_reward",
             "policy_gradient_norm",
+            "sparse_alignment_loss",
             "self_imitation_loss",
             "self_imitation_positive_ratio",
             "gradient_consistency_error",
@@ -648,6 +662,7 @@ class SuperMimicRunner:
             "critic_loss": aggregate["critic_loss"],
             "imagined_reward": aggregate["imagined_reward"],
             "policy_gradient_norm": aggregate["policy_gradient_norm"],
+            "sparse_alignment_loss": aggregate["sparse_alignment_loss"],
             "self_imitation_loss": aggregate["self_imitation_loss"],
             "self_imitation_positive_ratio": aggregate["self_imitation_positive_ratio"],
             "gradient_consistency_error": aggregate["gradient_consistency_error"],
@@ -723,9 +738,15 @@ class SuperMimicRunner:
             if self.mixed_tasks
             else ""
         )
+        sparse_text = (
+            f"sparse {row['sparse_alignment_loss']:.4f} "
+            if self.robot_spec.sparse_goal_dim
+            else ""
+        )
         print(
             f"it {iteration} | {row['wall_h']:.3f} h | wm {row['world_model_loss']:.4f} "
             f"e8 {row['world_model_error_8']:.4f} | {stage_text}"
+            f"{sparse_text}"
             f"pi {row['policy_loss']:.3f} "
             f"v {row['critic_loss']:.4f} imag_r {row['imagined_reward']:.3f} "
             f"surv {row['imagined_survival']:.3f} | sim_r {row['sim_reward']:.3f} "
@@ -789,6 +810,7 @@ class SuperMimicRunner:
                 "motion_policy_loss",
                 "teleop_policy_loss",
                 "alignment_loss",
+                "sparse_alignment_loss",
                 "switch_action_continuity_loss",
                 "critic_loss",
                 "motion_critic_loss",

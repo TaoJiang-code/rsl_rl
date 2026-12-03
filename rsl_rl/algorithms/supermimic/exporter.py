@@ -23,6 +23,8 @@ class _SuperMimicExportPolicy(nn.Module):
     def forward(self, observation_history: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         if self.interface == "motion":
             return self.policy(observation_history, goal)
+        if self.interface == "sparse":
+            return self.policy.forward_sparse(observation_history, goal)
         return self.policy.forward_teleop(observation_history, goal)
 
 
@@ -40,13 +42,14 @@ def export_supermimic_policy(
     """Export a SuperMimic policy with dynamic batch size and explicit history/goal inputs."""
     export_dir = Path(path)
     export_dir.mkdir(parents=True, exist_ok=True)
-    if interface not in ("motion", "teleop"):
+    if interface not in ("motion", "sparse", "teleop"):
         raise ValueError(f"Unknown SuperMimic export interface: {interface!r}.")
-    goal_dim = (
-        robot_spec.goal_dim(goal_frames)
-        if interface == "motion"
-        else robot_spec.teleop_goal_dim(goal_frames)
-    )
+    if interface == "motion":
+        goal_dim = robot_spec.goal_dim(goal_frames)
+    elif interface == "sparse":
+        goal_dim = robot_spec.sparse_goal_dim
+    else:
+        goal_dim = robot_spec.teleop_goal_dim(goal_frames)
     expected = (
         robot_spec.observation_dim,
         robot_spec.goal_dim(goal_frames),
@@ -66,6 +69,13 @@ def export_supermimic_policy(
         or policy.teleop_goal_dim != goal_dim
     ):
         raise ValueError("Policy does not contain the expected teleop encoder.")
+    if interface == "sparse" and (
+        policy.sparse_encoder is None
+        or policy.sparse_goal_norm is None
+        or policy.sparse_goal_dim != goal_dim
+        or goal_dim <= 0
+    ):
+        raise ValueError("Policy does not contain the expected sparse-reference encoder.")
     model = _SuperMimicExportPolicy(policy, interface=interface).eval()
     example_history = torch.zeros(1, history_length, robot_spec.observation_dim)
     example_goal = torch.zeros(1, goal_dim)
@@ -100,7 +110,7 @@ def export_supermimic_policy(
     )
 
     metadata = {
-        "format_version": 2 if interface == "teleop" else 1,
+        "format_version": 2 if interface in ("teleop", "sparse") else 1,
         "interface": interface,
         "inputs": {
             "observation_history": ["batch", history_length, robot_spec.observation_dim],
@@ -136,6 +146,20 @@ def export_supermimic_policy(
                 f"future_joint_velocity_scaled_0.1:{goal_frames}x{robot_spec.num_joints}",
             ]
             if interface == "teleop"
+            else [
+                "pelvis_next_position_heading_local:3",
+                "pelvis_next_orientation_heading_local_6d:6",
+                "torso_as_head_next_orientation_heading_local_6d:6",
+                "left_wrist_next_position_from_current_pelvis_heading_local:3",
+                "left_wrist_next_orientation_heading_local_6d:6",
+                "right_wrist_next_position_from_current_pelvis_heading_local:3",
+                "right_wrist_next_orientation_heading_local_6d:6",
+                "left_ankle_next_position_from_current_pelvis_heading_local:3",
+                "left_ankle_next_orientation_heading_local_6d:6",
+                "right_ankle_next_position_from_current_pelvis_heading_local:3",
+                "right_ankle_next_orientation_heading_local_6d:6",
+            ]
+            if interface == "sparse"
             else [
                 "per_frame_root_position_heading_local:3",
                 "per_frame_root_orientation_heading_local_6d:6",

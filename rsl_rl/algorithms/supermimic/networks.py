@@ -220,6 +220,7 @@ class Policy(nn.Module):
         history_length: int = 10,
         latent_dim: int = 32,
         teleop_goal_dim: int | None = None,
+        sparse_goal_dim: int | None = None,
         reference_action_skip: tuple[int, torch.Tensor, torch.Tensor] | None = None,
         observation_error_dim: int = 0,
     ):
@@ -229,6 +230,7 @@ class Policy(nn.Module):
         self.action_dim = action_dim
         self.history_length = history_length
         self.teleop_goal_dim = teleop_goal_dim
+        self.sparse_goal_dim = sparse_goal_dim
         self.observation_error_dim = int(observation_error_dim)
         if not 0 <= self.observation_error_dim < obs_dim:
             raise ValueError("Policy observation_error_dim must be in [0, obs_dim).")
@@ -259,6 +261,11 @@ class Policy(nn.Module):
             if teleop_goal_dim is None
             else mlp(teleop_goal_dim, [2048, 1024, 512, 256], latent_dim)
         )
+        self.sparse_encoder = (
+            None
+            if sparse_goal_dim is None
+            else mlp(sparse_goal_dim, [2048, 1024, 512, 256], latent_dim)
+        )
         decoder_observation_dim = (
             (obs_dim - self.observation_error_dim) * history_length
             + self.observation_error_dim
@@ -275,6 +282,9 @@ class Policy(nn.Module):
         self.goal_norm = RunningNorm(goal_dim)
         self.teleop_goal_norm = (
             None if teleop_goal_dim is None else RunningNorm(teleop_goal_dim)
+        )
+        self.sparse_goal_norm = (
+            None if sparse_goal_dim is None else RunningNorm(sparse_goal_dim)
         )
 
     def _decode(self, observation_history: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
@@ -315,6 +325,13 @@ class Policy(nn.Module):
             run_mlp(self.teleop_encoder, self.teleop_goal_norm(teleop_goal))
         )
 
+    def encode_sparse(self, sparse_goal: torch.Tensor) -> torch.Tensor:
+        if self.sparse_encoder is None or self.sparse_goal_norm is None:
+            raise RuntimeError("This SuperMimic policy has no sparse-reference encoder.")
+        return torch.tanh(
+            run_mlp(self.sparse_encoder, self.sparse_goal_norm(sparse_goal))
+        )
+
     def decode(self, observation_history: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
         return self._decode(observation_history, latent)
 
@@ -330,6 +347,18 @@ class Policy(nn.Module):
         teleop_goal: torch.Tensor,
     ) -> torch.Tensor:
         return self._decode(observation_history, self.encode_teleop(teleop_goal))
+
+    def forward_sparse(
+        self,
+        observation_history: torch.Tensor,
+        sparse_goal: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.motion_reference_action_offset >= 0:
+            raise RuntimeError(
+                "Sparse-reference inference is incompatible with reference-action skip "
+                "because the 51-D sparse goal has no joint-position reference."
+            )
+        return self._decode(observation_history, self.encode_sparse(sparse_goal))
 
     def forward_mixed(
         self,

@@ -77,6 +77,9 @@ class SuperMimicAlgorithm:
             cfg.get("value_gradient_consistency_epochs", 1)
         )
         self.policy_ema_decay = float(cfg.get("policy_ema_decay", 0.0))
+        self.sparse_alignment_weight = float(
+            cfg.get("sparse_reference_alignment_weight", 1.0)
+        )
         self.compile_enabled = bool(cfg.get("compile", True))
         self.compile_mode = str(cfg.get("compile_mode", "reduce-overhead"))
         self.compile_fullgraph = bool(cfg.get("compile_fullgraph", False))
@@ -102,6 +105,11 @@ class SuperMimicAlgorithm:
             self.robot_spec.num_joints,
             self.history_length,
             teleop_goal_dim=teleop_goal_dim,
+            sparse_goal_dim=(
+                self.robot_spec.sparse_goal_dim
+                if self.robot_spec.sparse_goal_dim > 0
+                else None
+            ),
             reference_action_skip=(
                 (
                     self.robot_spec.goal_joint_position_offset,
@@ -113,6 +121,13 @@ class SuperMimicAlgorithm:
             ),
             observation_error_dim=self.robot_spec.observation_error_dim,
         ).to(device)
+        if self.robot_spec.sparse_goal_dim and bool(
+            cfg.get("reference_action_skip", False)
+        ):
+            raise ValueError(
+                "Sparse-reference training requires default-centered actions; the sparse "
+                "goal does not contain the joint reference needed by reference-action skip."
+            )
         self.critic = Critic(critic_dim).to(device)
         self.recovery_amp = None
         if cfg.get("recovery_amp", False):
@@ -149,8 +164,17 @@ class SuperMimicAlgorithm:
         policy_optimizer_kwargs = dict(optimizer_kwargs)
         policy_optimizer_kwargs["lr"] = self.current_actor_learning_rate
         if self.mixed_tasks:
+            motion_parameters = chain(
+                self.policy.encoder.parameters(),
+                self.policy.decoder.parameters(),
+                (
+                    ()
+                    if self.policy.sparse_encoder is None
+                    else self.policy.sparse_encoder.parameters()
+                ),
+            )
             self.policy_optimizer = torch.optim.Adam(
-                chain(self.policy.encoder.parameters(), self.policy.decoder.parameters()),
+                motion_parameters,
                 betas=(0.9, 0.95),
                 **policy_optimizer_kwargs,
             )
@@ -386,6 +410,7 @@ class SuperMimicAlgorithm:
         transition: dict[str, torch.Tensor],
         observation,
         goal,
+        sparse_goal: torch.Tensor | None = None,
         teleop_goal: torch.Tensor | None = None,
         teleop_task: torch.Tensor | None = None,
     ) -> None:
@@ -400,6 +425,10 @@ class SuperMimicAlgorithm:
             self.policy.teleop_goal_norm.update(teleop_goal, teleop_task)
         else:
             self.policy.goal_norm.update(goal)
+        if self.policy.sparse_goal_norm is not None:
+            if sparse_goal is None:
+                raise ValueError("Sparse-reference normalizer requires a sparse goal.")
+            self.policy.sparse_goal_norm.update(sparse_goal)
         state = unflatten_state(transition["s"])
         next_state = unflatten_state(transition["s1"])
         if self.context_norm is not None:
@@ -1169,6 +1198,7 @@ class SuperMimicAlgorithm:
             "motion_policy_loss": zero,
             "teleop_policy_loss": alignment_loss.detach(),
             "alignment_loss": alignment_loss.detach(),
+            "sparse_alignment_loss": zero,
             "switch_action_continuity_loss": zero,
             "self_imitation_loss": zero,
             "self_imitation_positive_ratio": zero,
@@ -1518,6 +1548,15 @@ class SuperMimicAlgorithm:
             ) * final_survival * bootstrap
 
         alignment_loss = torch.zeros((), device=self.device)
+        sparse_alignment_loss = torch.zeros((), device=self.device)
+        if self.policy.sparse_encoder is not None:
+            sparse_goal = self.mdp.sparse_goal(start["f"])
+            with torch.no_grad():
+                sparse_target_latent = self.policy.encode_motion(initial_goal)
+            sparse_predicted_latent = self.policy.encode_sparse(sparse_goal)
+            sparse_alignment_loss = (
+                sparse_predicted_latent - sparse_target_latent
+            ).square().mean()
         switch_action_continuity_loss = torch.zeros((), device=self.device)
         if (
             self.mixed_tasks
@@ -1633,12 +1672,15 @@ class SuperMimicAlgorithm:
             )
 
             motion_parameters = list(chain(self.policy.encoder.parameters(), self.policy.decoder.parameters()))
+            if self.policy.sparse_encoder is not None:
+                motion_parameters.extend(self.policy.sparse_encoder.parameters())
             teleop_parameters = list(self.policy.teleop_encoder.parameters())
             self.policy_optimizer.zero_grad(set_to_none=True)
             self.teleop_optimizer.zero_grad(set_to_none=True)
             (
                 joint_policy_loss
                 + float(self.cfg.get("velocity_alignment_weight", 0.1)) * alignment_loss
+                + self.sparse_alignment_weight * sparse_alignment_loss
             ).backward()
             if consistency_enabled:
                 gradient_targets = self._value_gradient_targets(
@@ -1669,11 +1711,12 @@ class SuperMimicAlgorithm:
                 self.teleop_optimizer.step()
             policy_loss = joint_policy_loss + float(
                 self.cfg.get("velocity_alignment_weight", 0.1)
-            ) * alignment_loss
+            ) * alignment_loss + self.sparse_alignment_weight * sparse_alignment_loss
         else:
             policy_loss = (
                 -objective.mean()
                 + self.self_imitation_weight * self_imitation_loss
+                + self.sparse_alignment_weight * sparse_alignment_loss
             )
             motion_policy_loss = policy_loss
             self.policy_optimizer.zero_grad(set_to_none=True)
@@ -1907,6 +1950,7 @@ class SuperMimicAlgorithm:
             "motion_policy_loss": motion_policy_loss.detach(),
             "teleop_policy_loss": teleop_policy_loss.detach(),
             "alignment_loss": alignment_loss.detach(),
+            "sparse_alignment_loss": sparse_alignment_loss.detach(),
             "switch_action_continuity_loss": switch_action_continuity_loss.detach(),
             "self_imitation_loss": self_imitation_loss.detach(),
             "self_imitation_positive_ratio": self_imitation_positive_ratio.detach(),
@@ -2036,7 +2080,10 @@ class SuperMimicAlgorithm:
             self.recovery_amp.load_state_dict(state["recovery_amp"], load_optimizers=False)
         self.world_model.load_state_dict(state["world_model"])
         policy_state = state["policy"]
-        for name in ("encoder", "decoder", "obs_norm", "goal_norm"):
+        module_names = ["encoder", "decoder", "obs_norm", "goal_norm"]
+        if self.policy.sparse_encoder is not None:
+            module_names.extend(("sparse_encoder", "sparse_goal_norm"))
+        for name in module_names:
             module = getattr(self.policy, name)
             module.load_state_dict(self._module_state(policy_state, f"{name}."))
         if self.policy_ema is not None:

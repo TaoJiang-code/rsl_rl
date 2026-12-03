@@ -29,6 +29,7 @@ class SuperMimicRobotSpec:
     context_dim_override: int | None = None
     actuator_delay_groups: tuple[str, ...] = ()
     observation_error_dim: int = 0
+    sparse_goal_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_joints <= 0:
@@ -39,6 +40,8 @@ class SuperMimicRobotSpec:
             raise ValueError("SuperMimic context dimension must be positive.")
         if self.observation_error_dim < 0:
             raise ValueError("SuperMimic observation error dimension must be non-negative.")
+        if self.sparse_goal_dim < 0:
+            raise ValueError("SuperMimic sparse goal dimension must be non-negative.")
 
     @property
     def state_dim(self) -> int:
@@ -94,6 +97,8 @@ class SuperMimicRobotSpec:
             value["actuator_delay_groups"] = list(self.actuator_delay_groups)
         if self.observation_error_dim:
             value["observation_error_dim"] = self.observation_error_dim
+        if self.sparse_goal_dim:
+            value["sparse_goal_dim"] = self.sparse_goal_dim
         return value
 
     @classmethod
@@ -106,6 +111,7 @@ class SuperMimicRobotSpec:
             ),
             actuator_delay_groups=tuple(value.get("actuator_delay_groups", ())),
             observation_error_dim=int(value.get("observation_error_dim", 0)),
+            sparse_goal_dim=int(value.get("sparse_goal_dim", 0)),
         )
 
 
@@ -313,6 +319,9 @@ class SuperMimicMDP:
 
     def goal(self, frame: torch.Tensor, count: int) -> torch.Tensor:
         return self.motion.goal(frame, count)
+
+    def sparse_goal(self, frame: torch.Tensor) -> torch.Tensor:
+        return self.motion.sparse_goal(frame)
 
     def teleop_goal(
         self,
