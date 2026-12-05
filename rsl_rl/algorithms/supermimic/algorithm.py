@@ -64,6 +64,13 @@ class SuperMimicAlgorithm:
         )
         self.current_critic_learning_rate = self.base_learning_rate
         self.mixed_tasks = bool(cfg.get("mixed_motion_teleop", False))
+        self.sparse_reference_training = bool(
+            cfg.get("sparse_reference_training", False)
+        )
+        if self.mixed_tasks and self.sparse_reference_training:
+            raise ValueError(
+                "Mixed teleop and sparse-reference adaptation must use separate runs."
+            )
         self.structured_world_model = bool(cfg.get("structured_world_model", False))
         self.self_imitation_weight = float(cfg.get("self_imitation_weight", 0.0))
         self.self_imitation_weight_cap = float(cfg.get("self_imitation_weight_cap", 5.0))
@@ -121,6 +128,10 @@ class SuperMimicAlgorithm:
             ),
             observation_error_dim=self.robot_spec.observation_error_dim,
         ).to(device)
+        if self.sparse_reference_training and self.policy.sparse_encoder is None:
+            raise ValueError(
+                "Sparse-reference adaptation requires a sparse goal in the environment."
+            )
         if self.robot_spec.sparse_goal_dim and bool(
             cfg.get("reference_action_skip", False)
         ):
@@ -183,6 +194,15 @@ class SuperMimicAlgorithm:
                 betas=(0.9, 0.95),
                 **policy_optimizer_kwargs,
             )
+        elif self.sparse_reference_training:
+            self._requires_grad(self.policy.encoder, False)
+            self._requires_grad(self.policy.decoder, False)
+            self.policy_optimizer = torch.optim.Adam(
+                self.policy.sparse_encoder.parameters(),
+                betas=(0.9, 0.95),
+                **policy_optimizer_kwargs,
+            )
+            self.teleop_optimizer = None
         else:
             self.policy_optimizer = torch.optim.Adam(
                 self.policy.parameters(), betas=(0.9, 0.95), **policy_optimizer_kwargs
@@ -313,8 +333,11 @@ class SuperMimicAlgorithm:
             f"imagination_chunk={self.imagination_compile_chunk_size}x"
             f"{self.imagination_compile_chunks}"
         )
-        self.motion_initialized = not self.mixed_tasks
+        self.motion_initialized = not (
+            self.mixed_tasks or self.sparse_reference_training
+        )
         self.velocity_warmup_completed = 0
+        self.sparse_warmup_completed = 0
 
     def learning_rate(self, iteration: int) -> float:
         decay_iterations = int(self.cfg["learning_rate_decay_iterations"])
@@ -377,10 +400,18 @@ class SuperMimicAlgorithm:
         )
 
     @property
+    def in_sparse_warmup(self) -> bool:
+        return self.sparse_reference_training and self.sparse_warmup_completed < int(
+            self.cfg.get("sparse_warmup_updates", 500)
+        )
+
+    @property
     def training_stage(self) -> str:
-        if not self.mixed_tasks:
-            return "motion"
-        return "velocity_warmup" if self.in_velocity_warmup else "joint"
+        if self.mixed_tasks:
+            return "velocity_warmup" if self.in_velocity_warmup else "joint"
+        if self.sparse_reference_training:
+            return "sparse_warmup" if self.in_sparse_warmup else "sparse"
+        return "motion"
 
     def set_learning_rate(self, iteration: int) -> float:
         base_learning_rate = self.learning_rate(iteration)
@@ -414,7 +445,7 @@ class SuperMimicAlgorithm:
         teleop_goal: torch.Tensor | None = None,
         teleop_task: torch.Tensor | None = None,
     ) -> None:
-        if not self.in_velocity_warmup:
+        if not self.in_velocity_warmup and not self.sparse_reference_training:
             self.policy.obs_norm.update(observation)
         if self.mixed_tasks:
             if teleop_goal is None or teleop_task is None or self.policy.teleop_goal_norm is None:
@@ -423,7 +454,7 @@ class SuperMimicAlgorithm:
             if not self.in_velocity_warmup:
                 self.policy.goal_norm.update(goal, motion)
             self.policy.teleop_goal_norm.update(teleop_goal, teleop_task)
-        else:
+        elif not self.sparse_reference_training:
             self.policy.goal_norm.update(goal)
         if self.policy.sparse_goal_norm is not None:
             if sparse_goal is None:
@@ -958,7 +989,12 @@ class SuperMimicAlgorithm:
         goal,
         previous_action,
     ):
-        action = self.policy(observation_history, goal)
+        if self.sparse_reference_training:
+            action = self.policy.forward_sparse(
+                observation_history, self.mdp.sparse_goal(frame)
+            )
+        else:
+            action = self.policy(observation_history, goal)
         next_state = self.world_model.step(state, action, normalized_context, previous_action)
         next_frame = frame + 1
         observation = self.mdp.add_noise(self.mdp.observation(next_state, action, context, next_frame))
@@ -1220,6 +1256,62 @@ class SuperMimicAlgorithm:
             "soft_termination_end_effector": zero,
         }
 
+    def _sparse_warmup_update(self) -> dict[str, torch.Tensor]:
+        batch_size = int(self.cfg["policy_batch_size"])
+        start, _ = self._sample_valid_starts(batch_size)
+        frame = start["f"]
+        motion_goal = self.mdp.goal(frame, self.goal_frames)
+        sparse_goal = self.mdp.sparse_goal(frame)
+        with torch.no_grad():
+            target_latent = self.policy.encode_motion(motion_goal)
+        predicted_latent = self.policy.encode_sparse(sparse_goal)
+        alignment_loss = (predicted_latent - target_latent).square().mean()
+
+        sparse_parameters = list(self.policy.sparse_encoder.parameters())
+        self.policy_optimizer.zero_grad(set_to_none=True)
+        alignment_loss.backward()
+        gradient_norm = nn.utils.clip_grad_norm_(sparse_parameters, 1.0)
+        nn.utils.clip_grad_value_(sparse_parameters, 0.1)
+        if torch.isfinite(gradient_norm):
+            self.policy_optimizer.step()
+        self._update_policy_ema()
+        self.sparse_warmup_completed += 1
+
+        zero = torch.zeros((), device=self.device)
+        replay_recovery = zero
+        if self.mdp.context_layout is not None:
+            replay_recovery = (
+                start["xi"][..., self.mdp.context_layout.recovery_active]
+                .float()
+                .mean()
+            )
+        return {
+            "policy_loss": alignment_loss.detach(),
+            "motion_policy_loss": zero,
+            "teleop_policy_loss": zero,
+            "alignment_loss": zero,
+            "sparse_alignment_loss": alignment_loss.detach(),
+            "switch_action_continuity_loss": zero,
+            "self_imitation_loss": zero,
+            "self_imitation_positive_ratio": zero,
+            "gradient_consistency_error": zero,
+            "gradient_consistency_cosine": zero,
+            "critic_loss": zero,
+            "motion_critic_loss": zero,
+            "velocity_critic_loss": zero,
+            "imagined_reward": zero,
+            "imagined_motion_reward": zero,
+            "imagined_teleop_reward": zero,
+            "policy_gradient_norm": gradient_norm.detach(),
+            "imagined_survival": zero,
+            "valid_imagined_start_ratio": self.valid_imagined_start_ratio.detach(),
+            "replay_recovery_ratio": replay_recovery.detach(),
+            "imagined_recovery_ratio": zero,
+            "soft_termination_height": zero,
+            "soft_termination_tilt": zero,
+            "soft_termination_end_effector": zero,
+        }
+
     def _fit_critic(
         self,
         critic,
@@ -1286,6 +1378,8 @@ class SuperMimicAlgorithm:
         return loss, consistency_error, consistency_cosine
 
     def policy_update(self) -> dict[str, torch.Tensor]:
+        if self.in_sparse_warmup:
+            return self._sparse_warmup_update()
         if self.in_velocity_warmup:
             return self._velocity_warmup_update()
 
@@ -1774,6 +1868,8 @@ class SuperMimicAlgorithm:
             nn.utils.clip_grad_value_(motion_parameters, 0.1)
             if sparse_parameters:
                 nn.utils.clip_grad_value_(sparse_parameters, 0.1)
+            if self.sparse_reference_training:
+                gradient_norm = sparse_gradient_norm
             if torch.isfinite(gradient_norm) and torch.isfinite(
                 sparse_gradient_norm
             ):
@@ -2042,6 +2138,7 @@ class SuperMimicAlgorithm:
             "recovery_amp": None if self.recovery_amp is None else self.recovery_amp.state_dict(),
             "robot_spec": self.robot_spec.to_dict(),
             "mixed_tasks": self.mixed_tasks,
+            "sparse_reference_training": self.sparse_reference_training,
             "reference_action_skip": bool(
                 self.cfg.get("reference_action_skip", False)
             ),
@@ -2067,6 +2164,13 @@ class SuperMimicAlgorithm:
                     "velocity_warmup_completed": self.velocity_warmup_completed,
                 }
             )
+        elif self.sparse_reference_training:
+            state.update(
+                {
+                    "motion_initialized": self.motion_initialized,
+                    "sparse_warmup_completed": self.sparse_warmup_completed,
+                }
+            )
         return state
 
     @staticmethod
@@ -2078,18 +2182,30 @@ class SuperMimicAlgorithm:
         }
 
     def initialize_from_motion_checkpoint(self, state: dict) -> None:
-        if not self.mixed_tasks:
-            raise RuntimeError("Motion checkpoint initialization is only used by mixed training.")
+        if not (self.mixed_tasks or self.sparse_reference_training):
+            raise RuntimeError(
+                "Motion checkpoint initialization is only used by encoder-adaptation runs."
+            )
         if state.get("training_schema") != "single_decoder_recovery_amp_v2":
             raise ValueError("Checkpoint training architecture differs. Start a new run after the recovery cleanup.")
         saved_spec = state.get("robot_spec")
-        if saved_spec is not None and saved_spec != self.robot_spec.to_dict():
+        expected_spec = self.robot_spec.to_dict()
+        comparable_saved_spec = None if saved_spec is None else dict(saved_spec)
+        if self.mixed_tasks or self.sparse_reference_training:
+            expected_spec.pop("sparse_goal_dim", None)
+            if comparable_saved_spec is not None:
+                comparable_saved_spec.pop("sparse_goal_dim", None)
+        if comparable_saved_spec is not None and comparable_saved_spec != expected_spec:
             raise ValueError(
                 f"Motion checkpoint robot spec {saved_spec} does not match "
-                f"environment {self.robot_spec.to_dict()}."
+                f"the shared policy specification {expected_spec}."
             )
         if bool(state.get("mixed_tasks", False)):
             raise ValueError("Expected a full-reference checkpoint, but received a mixed-task checkpoint.")
+        if bool(state.get("sparse_reference_training", False)):
+            raise ValueError(
+                "Expected a full-reference checkpoint, but received a sparse-reference checkpoint."
+            )
         saved_reference_action_skip = bool(state.get("reference_action_skip", False))
         current_reference_action_skip = bool(
             self.cfg.get("reference_action_skip", False)
@@ -2120,8 +2236,6 @@ class SuperMimicAlgorithm:
         self.world_model.load_state_dict(state["world_model"])
         policy_state = state["policy"]
         module_names = ["encoder", "decoder", "obs_norm", "goal_norm"]
-        if self.policy.sparse_encoder is not None:
-            module_names.extend(("sparse_encoder", "sparse_goal_norm"))
         for name in module_names:
             module = getattr(self.policy, name)
             module.load_state_dict(self._module_state(policy_state, f"{name}."))
@@ -2136,6 +2250,7 @@ class SuperMimicAlgorithm:
             self.context_norm.load_state_dict(saved_context_norm)
         self.motion_initialized = True
         self.velocity_warmup_completed = 0
+        self.sparse_warmup_completed = 0
 
     def load_state_dict(self, state: dict, load_optimizers: bool = True) -> None:
         if state.get("training_schema") != "single_decoder_recovery_amp_v2":
@@ -2150,6 +2265,13 @@ class SuperMimicAlgorithm:
             raise ValueError(
                 "Checkpoint task interface does not match the current environment: "
                 f"checkpoint mixed_tasks={saved_mixed_tasks}, current={self.mixed_tasks}."
+            )
+        saved_sparse_training = bool(state.get("sparse_reference_training", False))
+        if saved_sparse_training != self.sparse_reference_training:
+            raise ValueError(
+                "Checkpoint sparse-reference mode does not match the current environment: "
+                f"checkpoint={saved_sparse_training}, "
+                f"current={self.sparse_reference_training}."
             )
         saved_reference_action_skip = bool(state.get("reference_action_skip", False))
         current_reference_action_skip = bool(
@@ -2186,6 +2308,11 @@ class SuperMimicAlgorithm:
             self.velocity_critic.load_state_dict(state["velocity_critic"])
             self.motion_initialized = bool(state.get("motion_initialized", True))
             self.velocity_warmup_completed = int(state.get("velocity_warmup_completed", 0))
+        elif self.sparse_reference_training:
+            self.motion_initialized = bool(state.get("motion_initialized", True))
+            self.sparse_warmup_completed = int(
+                state.get("sparse_warmup_completed", 0)
+            )
         saved_context_norm = state.get("context_norm")
         if self.context_norm is not None:
             if saved_context_norm is None:

@@ -44,6 +44,7 @@ _TENSORBOARD_TAGS = {
     "episode_length": "Train/episode_length",
     "normalized_return": "Train/normalized_return",
     "velocity_warmup_completed": "Train/velocity_warmup_completed",
+    "sparse_warmup_completed": "Train/sparse_warmup_completed",
     "policy_gradient_norm": "Policy/policy_gradient_norm",
     "self_imitation_positive_ratio": "Policy/self_imitation_positive_ratio",
     "gradient_consistency_error": "Policy/gradient_consistency_error",
@@ -119,6 +120,9 @@ class SuperMimicRunner:
         self.cfg = train_cfg
         self.algorithm_cfg = train_cfg["algorithm"]
         self.mixed_tasks = bool(self.algorithm_cfg.get("mixed_motion_teleop", False))
+        self.sparse_reference_training = bool(
+            self.algorithm_cfg.get("sparse_reference_training", False)
+        )
         self.log_dir = log_dir
         self.device = device
         self.current_learning_iteration = 0
@@ -477,6 +481,13 @@ class SuperMimicRunner:
                     teleop_goal,
                     teleop_task,
                 )
+            elif (
+                self.sparse_reference_training
+                and not self.algorithm.in_sparse_warmup
+            ):
+                action = self.algorithm.policy.forward_sparse(
+                    self.observation_history, sparse_goal
+                )
             else:
                 action = self.algorithm.policy(self.observation_history, goal)
             action = torch.clamp(
@@ -641,6 +652,8 @@ class SuperMimicRunner:
                 "alignment_loss", "switch_action_continuity_loss",
                 "motion_critic_loss", "velocity_critic_loss",
             ]
+        elif self.sparse_reference_training:
+            columns[5:5] = ["training_stage", "sparse_warmup_completed"]
         if self.algorithm.recovery_amp is not None:
             columns += ["recovery_amp_loss", "recovery_amp_reward"]
         self._csv_writer = csv.DictWriter(self._csv_file, fieldnames=columns)
@@ -708,6 +721,13 @@ class SuperMimicRunner:
                     "velocity_critic_loss": aggregate["velocity_critic_loss"],
                 }
             )
+        elif self.sparse_reference_training:
+            row.update(
+                {
+                    "training_stage": self.algorithm.training_stage,
+                    "sparse_warmup_completed": self.algorithm.sparse_warmup_completed,
+                }
+            )
         if self.algorithm.recovery_amp is not None:
             row["recovery_amp_loss"] = float(
                 self.algorithm.recovery_amp.last_loss.detach().cpu()
@@ -736,7 +756,13 @@ class SuperMimicRunner:
             f"{int(self.algorithm_cfg.get('velocity_warmup_updates', 0))} "
             f"align {row['alignment_loss']:.4f} "
             if self.mixed_tasks
-            else ""
+            else (
+                f"{row['training_stage']} "
+                f"{row['sparse_warmup_completed']}/"
+                f"{int(self.algorithm_cfg.get('sparse_warmup_updates', 0))} "
+                if self.sparse_reference_training
+                else ""
+            )
         )
         sparse_text = (
             f"sparse {row['sparse_alignment_loss']:.4f} "
@@ -764,10 +790,12 @@ class SuperMimicRunner:
         self.algorithm.critic.train()
         if self.algorithm.velocity_critic is not None:
             self.algorithm.velocity_critic.train()
-        if self.mixed_tasks and not self.algorithm.motion_initialized:
+        if (
+            self.mixed_tasks or self.sparse_reference_training
+        ) and not self.algorithm.motion_initialized:
             raise RuntimeError(
-                "Mixed SuperMimic training requires a pretrained full-reference checkpoint. "
-                "Pass --motion_checkpoint <model.pt>, or resume an existing mixed run."
+                "Encoder adaptation requires a pretrained full-reference checkpoint. "
+                "Pass --motion_checkpoint <model.pt>, or resume an existing adaptation run."
             )
         warmup_steps = max(int(self.algorithm_cfg["warmup_steps"]), self.algorithm.world_model_window)
         stats = _DeviceMetricAccumulator(
@@ -923,7 +951,7 @@ class SuperMimicRunner:
         )
         self.algorithm.initialize_from_motion_checkpoint(checkpoint)
         print(
-            "[INFO] Initialized mixed SuperMimic from full-reference checkpoint: "
+            "[INFO] Initialized SuperMimic encoder adaptation from full-reference checkpoint: "
             f"{path} (source iteration {int(checkpoint.get('iteration', 0))})."
         )
 
