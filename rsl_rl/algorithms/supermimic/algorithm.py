@@ -342,6 +342,8 @@ class SuperMimicAlgorithm:
     def learning_rate(self, iteration: int) -> float:
         decay_iterations = int(self.cfg["learning_rate_decay_iterations"])
         minimum_ratio = float(self.cfg["minimum_learning_rate_ratio"])
+        if decay_iterations <= 0:
+            return self.base_learning_rate
         if iteration >= decay_iterations:
             return self.base_learning_rate * minimum_ratio
         cosine = 0.5 * (1 + math.cos(math.pi * iteration / decay_iterations))
