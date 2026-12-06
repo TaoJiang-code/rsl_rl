@@ -106,47 +106,36 @@ def test_export_policy_keeps_dense_and_sparse_interfaces_in_one_module():
         sparse_goal_dim=51,
     )
     history = torch.randn(4, 10, 99)
-    padded_goal = torch.randn(4, 730)
-    interface_id = torch.tensor([[0], [0], [1], [1]])
+    dense_goal = torch.randn(4, 730)
+    sparse_goal = torch.randn(4, 51)
     policy.obs_norm.update(history)
-    policy.goal_norm.update(padded_goal)
-    policy.sparse_goal_norm.update(padded_goal[:, :51])
+    policy.goal_norm.update(dense_goal)
+    policy.sparse_goal_norm.update(sparse_goal)
     policy.eval()
     model = _SuperMimicExportPolicy(policy).eval()
 
     with torch.inference_mode():
-        dense_action = policy(history, padded_goal)
-        sparse_action = policy.forward_sparse(history, padded_goal[:, :51])
-        expected = torch.where(interface_id == 1, sparse_action, dense_action)
-        torch.testing.assert_close(
-            model.forward_interface(history, padded_goal, interface_id),
-            expected,
-        )
+        dense_action = policy(history, dense_goal)
+        sparse_action = policy.forward_sparse(history, sparse_goal)
+        torch.testing.assert_close(model(history, dense_goal), dense_action)
+        torch.testing.assert_close(model.forward_sparse(history, sparse_goal), sparse_action)
 
         traced = torch.jit.trace_module(
             model,
             {
-                "forward": (history[:1], padded_goal[:1]),
-                "forward_sparse": (history[:1], padded_goal[:1, :51]),
-                "forward_interface": (
-                    history[:1],
-                    padded_goal[:1],
-                    interface_id[:1],
-                ),
+                "forward": (history[:1], dense_goal[:1]),
+                "forward_sparse": (history[:1], sparse_goal[:1]),
             },
             strict=True,
         )
         traced = torch.jit.freeze(
             traced.eval(),
-            preserved_attrs=["forward_sparse", "forward_interface"],
+            preserved_attrs=["forward_sparse"],
         )
+        torch.testing.assert_close(traced(history, dense_goal), dense_action)
         torch.testing.assert_close(
-            traced.forward_sparse(history, padded_goal[:, :51]),
+            traced.forward_sparse(history, sparse_goal),
             sparse_action,
-        )
-        torch.testing.assert_close(
-            traced.forward_interface(history, padded_goal, interface_id),
-            expected,
         )
 
 
