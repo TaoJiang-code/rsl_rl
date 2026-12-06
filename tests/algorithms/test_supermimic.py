@@ -97,6 +97,59 @@ def test_sparse_reference_encoder_uses_shared_decoder_and_receives_gradients():
     assert any(parameter.grad is not None for parameter in policy.sparse_encoder.parameters())
 
 
+def test_export_policy_keeps_dense_and_sparse_interfaces_in_one_module():
+    policy = Policy(
+        obs_dim=99,
+        goal_dim=730,
+        action_dim=29,
+        history_length=10,
+        sparse_goal_dim=51,
+    )
+    history = torch.randn(4, 10, 99)
+    padded_goal = torch.randn(4, 730)
+    interface_id = torch.tensor([[0], [0], [1], [1]])
+    policy.obs_norm.update(history)
+    policy.goal_norm.update(padded_goal)
+    policy.sparse_goal_norm.update(padded_goal[:, :51])
+    policy.eval()
+    model = _SuperMimicExportPolicy(policy).eval()
+
+    with torch.inference_mode():
+        dense_action = policy(history, padded_goal)
+        sparse_action = policy.forward_sparse(history, padded_goal[:, :51])
+        expected = torch.where(interface_id == 1, sparse_action, dense_action)
+        torch.testing.assert_close(
+            model.forward_interface(history, padded_goal, interface_id),
+            expected,
+        )
+
+        traced = torch.jit.trace_module(
+            model,
+            {
+                "forward": (history[:1], padded_goal[:1]),
+                "forward_sparse": (history[:1], padded_goal[:1, :51]),
+                "forward_interface": (
+                    history[:1],
+                    padded_goal[:1],
+                    interface_id[:1],
+                ),
+            },
+            strict=True,
+        )
+        traced = torch.jit.freeze(
+            traced.eval(),
+            preserved_attrs=["forward_sparse", "forward_interface"],
+        )
+        torch.testing.assert_close(
+            traced.forward_sparse(history, padded_goal[:, :51]),
+            sparse_action,
+        )
+        torch.testing.assert_close(
+            traced.forward_interface(history, padded_goal, interface_id),
+            expected,
+        )
+
+
 def test_fused_small_matrix_ops_match_torch_matmul_and_gradients():
     matrix_a = torch.randn(4, 1, 3, 3, requires_grad=True)
     matrix_b = torch.randn(1, 5, 3, 3, requires_grad=True)

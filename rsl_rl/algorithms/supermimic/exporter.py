@@ -1,4 +1,4 @@
-"""JIT and ONNX export for the two-input SuperMimic policy."""
+"""JIT and ONNX export for SuperMimic's shared-decoder policy."""
 
 from __future__ import annotations
 
@@ -26,6 +26,57 @@ class _SuperMimicExportPolicy(nn.Module):
         if self.interface == "sparse":
             return self.policy.forward_sparse(observation_history, goal)
         return self.policy.forward_teleop(observation_history, goal)
+
+    def forward_sparse(
+        self, observation_history: torch.Tensor, sparse_goal: torch.Tensor
+    ) -> torch.Tensor:
+        return self.policy.forward_sparse(observation_history, sparse_goal)
+
+    def forward_teleop(
+        self, observation_history: torch.Tensor, teleop_goal: torch.Tensor
+    ) -> torch.Tensor:
+        return self.policy.forward_teleop(observation_history, teleop_goal)
+
+    def forward_interface(
+        self,
+        observation_history: torch.Tensor,
+        padded_goal: torch.Tensor,
+        interface_id: torch.Tensor,
+    ) -> torch.Tensor:
+        """Select an encoder while keeping one fixed-width deployment graph."""
+        action = self.policy(
+            observation_history, padded_goal[..., : self.policy.goal_dim]
+        )
+        selector = interface_id.reshape(-1, 1)
+        if self.policy.sparse_encoder is not None:
+            sparse_action = self.policy.forward_sparse(
+                observation_history,
+                padded_goal[..., : self.policy.sparse_goal_dim],
+            )
+            action = torch.where(selector == 1, sparse_action, action)
+        if self.policy.teleop_encoder is not None:
+            teleop_action = self.policy.forward_teleop(
+                observation_history,
+                padded_goal[..., : self.policy.teleop_goal_dim],
+            )
+            action = torch.where(selector == 2, teleop_action, action)
+        return action
+
+
+class _SuperMimicUnifiedOnnxPolicy(nn.Module):
+    """Expose the fixed-width multi-interface method as the ONNX forward graph."""
+
+    def __init__(self, model: _SuperMimicExportPolicy):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        interface_id: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model.forward_interface(observation_history, goal, interface_id)
 
 
 def export_supermimic_policy(
@@ -76,45 +127,129 @@ def export_supermimic_policy(
         or goal_dim <= 0
     ):
         raise ValueError("Policy does not contain the expected sparse-reference encoder.")
+    has_sparse = (
+        policy.sparse_encoder is not None
+        and policy.sparse_goal_norm is not None
+        and policy.sparse_goal_dim > 0
+    )
+    has_teleop = (
+        policy.teleop_encoder is not None
+        and policy.teleop_goal_norm is not None
+        and policy.teleop_goal_dim > 0
+    )
     model = _SuperMimicExportPolicy(policy, interface=interface).eval()
     example_history = torch.zeros(1, history_length, robot_spec.observation_dim)
     example_goal = torch.zeros(1, goal_dim)
 
     jit_path = export_dir / jit_filename
     with torch.inference_mode():
-        traced = torch.jit.trace(model, (example_history, example_goal), strict=True)
+        trace_inputs = {"forward": (example_history, example_goal)}
+        preserved_methods: list[str] = []
+        if interface == "motion" and has_sparse:
+            trace_inputs["forward_sparse"] = (
+                example_history,
+                torch.zeros(1, policy.sparse_goal_dim),
+            )
+            preserved_methods.append("forward_sparse")
+        if interface == "motion" and has_teleop:
+            trace_inputs["forward_teleop"] = (
+                example_history,
+                torch.zeros(1, policy.teleop_goal_dim),
+            )
+            preserved_methods.append("forward_teleop")
+        if interface == "motion" and (has_sparse or has_teleop):
+            trace_inputs["forward_interface"] = (
+                example_history,
+                torch.zeros(1, policy.goal_dim),
+                torch.zeros(1, 1, dtype=torch.int64),
+            )
+            preserved_methods.append("forward_interface")
+        traced = torch.jit.trace_module(model, trace_inputs, strict=True)
         traced.eval()
-        traced = torch.jit.freeze(traced)
+        traced = torch.jit.freeze(traced, preserved_attrs=preserved_methods)
         torch.testing.assert_close(
             traced(example_history, example_goal),
             model(example_history, example_goal),
             rtol=1.0e-5,
             atol=1.0e-6,
         )
+        if interface == "motion" and has_sparse:
+            sparse_goal = torch.zeros(1, policy.sparse_goal_dim)
+            torch.testing.assert_close(
+                traced.forward_sparse(example_history, sparse_goal),
+                model.forward_sparse(example_history, sparse_goal),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
+        if interface == "motion" and has_teleop:
+            teleop_goal = torch.zeros(1, policy.teleop_goal_dim)
+            torch.testing.assert_close(
+                traced.forward_teleop(example_history, teleop_goal),
+                model.forward_teleop(example_history, teleop_goal),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
+        if interface == "motion" and (has_sparse or has_teleop):
+            padded_goal = torch.zeros(1, policy.goal_dim)
+            interface_ids = [0]
+            if has_sparse:
+                interface_ids.append(1)
+            if has_teleop:
+                interface_ids.append(2)
+            for interface_id in interface_ids:
+                selector = torch.full((1, 1), interface_id, dtype=torch.int64)
+                torch.testing.assert_close(
+                    traced.forward_interface(example_history, padded_goal, selector),
+                    model.forward_interface(example_history, padded_goal, selector),
+                    rtol=1.0e-5,
+                    atol=1.0e-6,
+                )
         traced.save(str(jit_path))
 
     onnx_path = export_dir / onnx_filename
-    torch.onnx.export(
-        model,
-        (example_history, example_goal),
-        str(onnx_path),
-        input_names=["observation_history", "goal"],
-        output_names=["action"],
-        dynamic_axes={
+    unified_export = interface == "motion" and (has_sparse or has_teleop)
+    if unified_export:
+        onnx_model = _SuperMimicUnifiedOnnxPolicy(model).eval()
+        onnx_inputs = (
+            example_history,
+            torch.zeros(1, policy.goal_dim),
+            torch.zeros(1, 1, dtype=torch.int64),
+        )
+        input_names = ["observation_history", "goal", "interface_id"]
+        dynamic_axes = {
+            "observation_history": {0: "batch"},
+            "goal": {0: "batch"},
+            "interface_id": {0: "batch"},
+            "action": {0: "batch"},
+        }
+    else:
+        onnx_model = model
+        onnx_inputs = (example_history, example_goal)
+        input_names = ["observation_history", "goal"]
+        dynamic_axes = {
             "observation_history": {0: "batch"},
             "goal": {0: "batch"},
             "action": {0: "batch"},
-        },
+        }
+    torch.onnx.export(
+        onnx_model,
+        onnx_inputs,
+        str(onnx_path),
+        input_names=input_names,
+        output_names=["action"],
+        dynamic_axes=dynamic_axes,
         opset_version=17,
         do_constant_folding=True,
     )
 
     metadata = {
-        "format_version": 2 if interface in ("teleop", "sparse") else 1,
-        "interface": interface,
+        "format_version": 3 if unified_export else (2 if interface in ("teleop", "sparse") else 1),
+        "interface": "multi" if unified_export else interface,
+        "default_interface": interface,
         "inputs": {
             "observation_history": ["batch", history_length, robot_spec.observation_dim],
-            "goal": ["batch", goal_dim],
+            "goal": ["batch", policy.goal_dim if unified_export else goal_dim],
+            **({"interface_id": ["batch", 1]} if unified_export else {}),
         },
         "outputs": {"action": ["batch", robot_spec.num_joints]},
         "action_semantics": (
@@ -172,6 +307,40 @@ def export_supermimic_policy(
         "goal_frames": goal_frames,
         "robot_spec": robot_spec.to_dict(),
     }
+    if unified_export:
+        metadata["interfaces"] = {
+            "motion": {
+                "id": 0,
+                "jit_method": "forward",
+                "goal_dim": policy.goal_dim,
+            },
+            **(
+                {
+                    "sparse": {
+                        "id": 1,
+                        "jit_method": "forward_sparse",
+                        "goal_dim": policy.sparse_goal_dim,
+                    }
+                }
+                if has_sparse
+                else {}
+            ),
+            **(
+                {
+                    "teleop": {
+                        "id": 2,
+                        "jit_method": "forward_teleop",
+                        "goal_dim": policy.teleop_goal_dim,
+                    }
+                }
+                if has_teleop
+                else {}
+            ),
+        }
+        metadata["onnx_goal_padding"] = (
+            "Place the selected interface goal in the leading dimensions and zero-pad "
+            f"to {policy.goal_dim} values. Select it with interface_id."
+        )
     if interface == "motion":
         # Preserve the original deployment metadata key for existing consumers.
         metadata["goal_frame_layout"] = [
