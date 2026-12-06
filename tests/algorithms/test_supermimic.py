@@ -69,18 +69,18 @@ def test_state_and_rotation_round_trip():
 
 
 def test_sparse_reference_encoder_uses_shared_decoder_and_receives_gradients():
-    spec = SuperMimicRobotSpec(29, 14, sparse_goal_dim=51)
+    spec = SuperMimicRobotSpec(29, 14, sparse_goal_dim=510)
     assert SuperMimicRobotSpec.from_dict(spec.to_dict()) == spec
     policy = Policy(
         obs_dim=99,
         goal_dim=730,
         action_dim=29,
         history_length=10,
-        sparse_goal_dim=51,
+        sparse_goal_dim=510,
     )
     history = torch.randn(4, 10, 99)
     dense_goal = torch.randn(4, 730)
-    sparse_goal = torch.randn(4, 51)
+    sparse_goal = torch.randn(4, 510)
     policy.obs_norm.update(history)
     policy.goal_norm.update(dense_goal)
     policy.sparse_goal_norm.update(sparse_goal)
@@ -103,11 +103,11 @@ def test_export_policy_keeps_dense_and_sparse_interfaces_in_one_module():
         goal_dim=730,
         action_dim=29,
         history_length=10,
-        sparse_goal_dim=51,
+        sparse_goal_dim=510,
     )
     history = torch.randn(4, 10, 99)
     dense_goal = torch.randn(4, 730)
-    sparse_goal = torch.randn(4, 51)
+    sparse_goal = torch.randn(4, 510)
     policy.obs_norm.update(history)
     policy.goal_norm.update(dense_goal)
     policy.sparse_goal_norm.update(sparse_goal)

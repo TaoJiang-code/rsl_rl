@@ -287,6 +287,8 @@ def export_supermimic_policy(
                         "id": 1,
                         "jit_method": "forward_sparse",
                         "goal_dim": policy.sparse_goal_dim,
+                        "goal_frames": goal_frames,
+                        "goal_frame_dim": policy.sparse_goal_dim // goal_frames,
                     }
                 }
                 if has_sparse

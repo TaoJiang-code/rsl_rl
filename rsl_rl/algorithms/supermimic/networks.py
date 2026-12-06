@@ -356,7 +356,7 @@ class Policy(nn.Module):
         if self.motion_reference_action_offset >= 0:
             raise RuntimeError(
                 "Sparse-reference inference is incompatible with reference-action skip "
-                "because the 51-D sparse goal has no joint-position reference."
+                "because the sparse goal has no joint-position reference."
             )
         return self._decode(observation_history, self.encode_sparse(sparse_goal))
 

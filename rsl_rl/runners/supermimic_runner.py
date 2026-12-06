@@ -132,6 +132,12 @@ class SuperMimicRunner:
         os.makedirs(log_dir, exist_ok=True)
 
         self.motion = self.unwrapped.command_manager.get_term("motion")
+        algorithm_goal_frames = int(self.algorithm_cfg["goal_frames"])
+        if self.motion.cfg.goal_frames != algorithm_goal_frames:
+            raise ValueError(
+                "Environment and algorithm use different SuperMimic goal horizons: "
+                f"{self.motion.cfg.goal_frames} != {algorithm_goal_frames}."
+            )
         self.velocity_command_name = str(
             self.algorithm_cfg.get("velocity_command_name", "velocity")
         )
