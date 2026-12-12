@@ -88,10 +88,16 @@ class WorldModel(nn.Module):
         super().__init__()
         self.num_joints = robot_spec.num_joints
         self.uses_action_history = robot_spec.uses_action_history
+        self.auxiliary_control_dim = robot_spec.auxiliary_control_dim
         self.structured = structured
         self.control_dt = control_dt
         action_dim = self.num_joints * (2 if self.uses_action_history else 1)
-        self.input_dim = robot_spec.invariant_dim + action_dim + robot_spec.context_dim
+        self.input_dim = (
+            robot_spec.invariant_dim
+            + action_dim
+            + self.auxiliary_control_dim
+            + robot_spec.context_dim
+        )
         self.net = mlp(
             self.input_dim,
             [2048, 2048, 2048],
@@ -105,13 +111,30 @@ class WorldModel(nn.Module):
         self.out_norm = RunningNorm(robot_spec.state_increment_dim, eps=1e-4)
         self.increment_norm = RunningNorm(robot_spec.state_increment_dim, eps=1e-4)
 
-    def inputs(self, state, action, normalized_context, previous_action=None):
+    def inputs(
+        self,
+        state,
+        action,
+        normalized_context,
+        previous_action=None,
+        auxiliary_control=None,
+    ):
         values = [invariant_features(state)]
         if self.uses_action_history:
             if previous_action is None:
                 raise ValueError("Delayed-actuator world model requires previous_action.")
             values.append(previous_action)
-        values.extend((action, normalized_context))
+        values.append(action)
+        if self.auxiliary_control_dim:
+            if auxiliary_control is None:
+                raise ValueError("World model requires its auxiliary control input.")
+            if auxiliary_control.shape[-1] != self.auxiliary_control_dim:
+                raise ValueError(
+                    "World-model auxiliary control dimension mismatch: "
+                    f"{auxiliary_control.shape[-1]} != {self.auxiliary_control_dim}."
+                )
+            values.append(auxiliary_control)
+        values.append(normalized_context)
         return torch.cat(values, -1)
 
     @staticmethod
@@ -160,11 +183,26 @@ class WorldModel(nn.Module):
             (dp - drift_p, dtheta - drift_theta, dv, dw, dq - drift_q, dqd), -1
         )
 
-    def step(self, state, action, normalized_context, previous_action=None):
+    def step(
+        self,
+        state,
+        action,
+        normalized_context,
+        previous_action=None,
+        auxiliary_control=None,
+    ):
         p, rotation, v, w, q, qd = state
         output = run_mlp(
             self.net,
-            self.in_norm(self.inputs(state, action, normalized_context, previous_action)),
+            self.in_norm(
+                self.inputs(
+                    state,
+                    action,
+                    normalized_context,
+                    previous_action,
+                    auxiliary_control,
+                )
+            ),
         )
         delta = output * self.out_norm.std() + self.out_norm.mean
         return self.integrate(state, delta)
@@ -209,6 +247,33 @@ class WorldModel(nn.Module):
             ),
             -1,
         )
+
+
+class WrenchController(nn.Module):
+    """Predict normalized body-local 6D wrenches from state, action, and reference."""
+
+    def __init__(
+        self,
+        robot_spec: SuperMimicRobotSpec,
+        goal_dim: int,
+        hidden_dims: tuple[int, ...] = (1024, 512, 256),
+    ):
+        super().__init__()
+        if robot_spec.auxiliary_control_dim <= 0:
+            raise ValueError("WrenchController requires a positive auxiliary control dimension.")
+        self.input_dim = robot_spec.invariant_dim + robot_spec.num_joints + goal_dim
+        self.output_dim = robot_spec.auxiliary_control_dim
+        self.in_norm = RunningNorm(self.input_dim)
+        self.net = mlp(self.input_dim, list(hidden_dims), self.output_dim, nn.SiLU, True)
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def inputs(self, state, action: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
+        return torch.cat((invariant_features(state), action, goal), -1)
+
+    def forward(self, state, action: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
+        value = run_mlp(self.net, self.in_norm(self.inputs(state, action, goal)))
+        return torch.tanh(value)
 
 
 class Policy(nn.Module):

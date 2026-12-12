@@ -15,7 +15,12 @@ from rsl_rl.algorithms.supermimic.mdp import (
     flatten_state,
     unflatten_state,
 )
-from rsl_rl.algorithms.supermimic.networks import Policy, RunningNorm, WorldModel
+from rsl_rl.algorithms.supermimic.networks import (
+    Policy,
+    RunningNorm,
+    WorldModel,
+    WrenchController,
+)
 from rsl_rl.algorithms.supermimic.rotations import (
     mat33_mul,
     mat33_vec,
@@ -95,6 +100,47 @@ def test_sparse_reference_encoder_uses_shared_decoder_and_receives_gradients():
     assert sparse_latent.shape == (4, 32)
     assert sparse_action.shape == (4, 29)
     assert any(parameter.grad is not None for parameter in policy.sparse_encoder.parameters())
+
+
+def test_learned_wrench_extends_world_model_and_keeps_bptt_gradient():
+    spec = SuperMimicRobotSpec(
+        num_joints=2,
+        num_tracked_bodies=1,
+        context_dim_override=3,
+        auxiliary_control_dim=36,
+    )
+    assert SuperMimicRobotSpec.from_dict(spec.to_dict()) == spec
+    goal_dim = spec.goal_dim(10)
+    controller = WrenchController(spec, goal_dim, hidden_dims=(32, 16, 8))
+    model = WorldModel(spec, structured=True)
+    with torch.no_grad():
+        model.net[-1].weight.normal_(0.0, 1.0e-3)
+    model.requires_grad_(False)
+
+    batch = 2
+    state = (
+        torch.zeros(batch, 3),
+        torch.eye(3).expand(batch, -1, -1).clone(),
+        torch.zeros(batch, 3),
+        torch.zeros(batch, 3),
+        torch.zeros(batch, 2),
+        torch.zeros(batch, 2),
+    )
+    action = torch.zeros(batch, 2)
+    goal = torch.randn(batch, goal_dim)
+    wrench = controller(state, action, goal)
+    next_state = model.step(
+        state,
+        action,
+        torch.zeros(batch, 3),
+        auxiliary_control=wrench,
+    )
+    sum(value.square().mean() for value in next_state).backward()
+
+    assert wrench.shape == (batch, 36)
+    assert model.input_dim == spec.invariant_dim + spec.num_joints + 36 + 3
+    assert any(parameter.grad is not None for parameter in controller.parameters())
+    assert all(parameter.grad is None for parameter in model.parameters())
 
 
 def test_export_policy_keeps_dense_and_sparse_interfaces_in_one_module():

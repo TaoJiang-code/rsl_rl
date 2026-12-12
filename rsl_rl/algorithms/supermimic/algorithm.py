@@ -17,7 +17,7 @@ from .mdp import (
     normalize_context,
     unflatten_state,
 )
-from .networks import Critic, Policy, RunningNorm, WorldModel
+from .networks import Critic, Policy, RunningNorm, WorldModel, WrenchController
 from . import networks
 from .rotations import mat33_mul
 
@@ -67,6 +67,21 @@ class SuperMimicAlgorithm:
         self.sparse_reference_training = bool(
             cfg.get("sparse_reference_training", False)
         )
+        self.learned_wrench = self.robot_spec.auxiliary_control_dim > 0
+        if self.learned_wrench != bool(cfg.get("learned_wrench", False)):
+            raise ValueError(
+                "SuperMimic environment and algorithm disagree about learned-wrench control."
+            )
+        self.wrench_spec = {
+            "body_names": tuple(cfg.get("wrench_body_names", ())),
+            "force_limit": float(cfg.get("wrench_force_limit", 0.0)),
+            "torque_limit": float(cfg.get("wrench_torque_limit", 0.0)),
+        }
+        if self.learned_wrench:
+            if 6 * len(self.wrench_spec["body_names"]) != self.robot_spec.auxiliary_control_dim:
+                raise ValueError("Each learned-wrench body must contribute exactly 6 values.")
+            if self.wrench_spec["force_limit"] <= 0.0 or self.wrench_spec["torque_limit"] <= 0.0:
+                raise ValueError("Learned-wrench force and torque limits must be positive.")
         if self.mixed_tasks and self.sparse_reference_training:
             raise ValueError(
                 "Mixed teleop and sparse-reference adaptation must use separate runs."
@@ -128,6 +143,15 @@ class SuperMimicAlgorithm:
             ),
             observation_error_dim=self.robot_spec.observation_error_dim,
         ).to(device)
+        self.wrench_controller = (
+            WrenchController(
+                self.robot_spec,
+                goal_dim,
+                hidden_dims=tuple(cfg.get("wrench_hidden_dims", (1024, 512, 256))),
+            ).to(device)
+            if self.learned_wrench
+            else None
+        )
         if self.sparse_reference_training and self.policy.sparse_encoder is None:
             raise ValueError(
                 "Sparse-reference adaptation requires a sparse goal in the environment."
@@ -208,6 +232,15 @@ class SuperMimicAlgorithm:
                 self.policy.parameters(), betas=(0.9, 0.95), **policy_optimizer_kwargs
             )
             self.teleop_optimizer = None
+        self.wrench_optimizer = (
+            None
+            if self.wrench_controller is None
+            else torch.optim.Adam(
+                self.wrench_controller.parameters(),
+                betas=(0.9, 0.95),
+                **policy_optimizer_kwargs,
+            )
+        )
         self.critic_optimizer = torch.optim.Adam(
             self.critic.parameters(), **optimizer_kwargs
         )
@@ -429,6 +462,8 @@ class SuperMimicAlgorithm:
         actor_optimizers = [self.policy_optimizer]
         if self.teleop_optimizer is not None:
             actor_optimizers.append(self.teleop_optimizer)
+        if self.wrench_optimizer is not None:
+            actor_optimizers.append(self.wrench_optimizer)
         for optimizer in actor_optimizers:
             for group in optimizer.param_groups:
                 group["lr"] = actor_learning_rate
@@ -464,6 +499,10 @@ class SuperMimicAlgorithm:
             self.policy.sparse_goal_norm.update(sparse_goal)
         state = unflatten_state(transition["s"])
         next_state = unflatten_state(transition["s1"])
+        if self.wrench_controller is not None:
+            self.wrench_controller.in_norm.update(
+                self.wrench_controller.inputs(state, transition["a"], goal)
+            )
         if self.context_norm is not None:
             self.context_norm.update(transition["xi"])
         context = self._normalize_context(transition["xi"])
@@ -473,6 +512,7 @@ class SuperMimicAlgorithm:
                 transition["a"],
                 context,
                 transition["a_prev"],
+                transition["u"],
             )
         )
         self.world_model.out_norm.update(self.world_model.targets(state, next_state))
@@ -483,7 +523,9 @@ class SuperMimicAlgorithm:
             return self.context_norm(context)
         return normalize_context(context)
 
-    def _world_model_rollout(self, state, action, previous_action, context):
+    def _world_model_rollout(
+        self, state, action, previous_action, context, auxiliary_control
+    ):
         state = unflatten_state(state[:, 0])
         predictions = []
         for step in range(self.world_model_window):
@@ -492,6 +534,7 @@ class SuperMimicAlgorithm:
                 action[:, step],
                 self._normalize_context(context[:, step]),
                 previous_action[:, step],
+                auxiliary_control[:, step],
             )
             predictions.append(state)
         predicted = tuple(torch.stack([value[index] for value in predictions], 1) for index in range(6))
@@ -539,7 +582,11 @@ class SuperMimicAlgorithm:
         window = self.world_model_window
         sample = self._next_world_model_sample()
         predicted = self.world_model_rollout(
-            sample["s"], sample["a"], sample["a_prev"], sample["xi"]
+            sample["s"],
+            sample["a"],
+            sample["a_prev"],
+            sample["xi"],
+            sample["u"],
         )
         loss, last_errors = self.world_model_error(predicted, sample["s1"], sample["mask"])
         self.world_model_optimizer.zero_grad(set_to_none=True)
@@ -981,6 +1028,32 @@ class SuperMimicAlgorithm:
             -1,
         )
 
+    def predict_auxiliary_control(self, state, action, goal):
+        """Return the normalized learned wrench used by simulation and imagination."""
+        if self.wrench_controller is None:
+            shape = action.shape[:-1] + (0,)
+            return action.new_zeros(shape)
+        return self.wrench_controller(state, action, goal)
+
+    @torch.no_grad()
+    def sample_auxiliary_control_schedule(self, frame):
+        """Sample a gate on each bin boundary and hold it within the bin."""
+        gates = []
+        previous_bin = self.motion.wrench_assistance_bin_ids(frame)
+        probability = self.motion.wrench_assistance_probability(frame)
+        gate = (torch.rand_like(probability) < probability).to(probability.dtype)[:, None]
+        for step in range(self.horizon):
+            step_frame = frame + step
+            step_bin = self.motion.wrench_assistance_bin_ids(step_frame)
+            step_probability = self.motion.wrench_assistance_probability(step_frame)
+            candidate = (
+                torch.rand_like(step_probability) < step_probability
+            ).to(step_probability.dtype)[:, None]
+            gate = torch.where((step_bin != previous_bin)[:, None], candidate, gate)
+            gates.append(gate)
+            previous_bin = step_bin
+        return torch.stack(gates)
+
     def _imagination_step(
         self,
         state,
@@ -990,6 +1063,7 @@ class SuperMimicAlgorithm:
         normalized_context,
         goal,
         previous_action,
+        auxiliary_control_gate,
     ):
         if self.sparse_reference_training:
             action = self.policy.forward_sparse(
@@ -997,7 +1071,17 @@ class SuperMimicAlgorithm:
             )
         else:
             action = self.policy(observation_history, goal)
-        next_state = self.world_model.step(state, action, normalized_context, previous_action)
+        auxiliary_control = (
+            self.predict_auxiliary_control(state, action, goal)
+            * auxiliary_control_gate
+        )
+        next_state = self.world_model.step(
+            state,
+            action,
+            normalized_context,
+            previous_action,
+            auxiliary_control,
+        )
         next_frame = frame + 1
         observation = self.mdp.add_noise(self.mdp.observation(next_state, action, context, next_frame))
         next_history = torch.cat((observation_history[:, 1:], observation[:, None]), 1)
@@ -1014,6 +1098,7 @@ class SuperMimicAlgorithm:
         goal,
         previous_action,
         episode_step,
+        auxiliary_control_gate,
     ):
         """Run one fixed motion-only chunk while preserving BPTT carry state."""
         state_sequence = [[] for _ in range(6)]
@@ -1022,7 +1107,7 @@ class SuperMimicAlgorithm:
         frames = []
         goals = []
         contexts = [context]
-        for _ in range(self.imagination_compile_chunk_size):
+        for step in range(self.imagination_compile_chunk_size):
             previous_actions.append(previous_action)
             state, previous_action, observation_history, frame, goal = self._imagination_step(
                 state,
@@ -1032,6 +1117,7 @@ class SuperMimicAlgorithm:
                 normalized_context,
                 goal,
                 previous_action,
+                auxiliary_control_gate[step],
             )
             for index, value in enumerate(state):
                 state_sequence[index].append(value)
@@ -1077,7 +1163,14 @@ class SuperMimicAlgorithm:
         action = self.policy.forward_mixed(
             observation_history, motion_goal, teleop_goal, teleop_task
         )
-        next_state = self.world_model.step(state, action, normalized_context, previous_action)
+        auxiliary_control = self.predict_auxiliary_control(state, action, motion_goal)
+        next_state = self.world_model.step(
+            state,
+            action,
+            normalized_context,
+            previous_action,
+            auxiliary_control,
+        )
         next_frame = frame + 1
         next_velocity_command, next_velocity_time_left = self._advance_velocity_command(
             velocity_command, velocity_time_left
@@ -1508,6 +1601,7 @@ class SuperMimicAlgorithm:
                 normalized_context = self._normalize_context(context)
                 contexts.append(context)
         else:
+            auxiliary_control_schedule = self.sample_auxiliary_control_schedule(frame)
             state_chunks = [[] for _ in range(6)]
             action_chunks = []
             previous_action_chunks = []
@@ -1534,6 +1628,11 @@ class SuperMimicAlgorithm:
                     goal,
                     previous_action,
                     episode_step,
+                    auxiliary_control_schedule[
+                        chunk_index
+                        * self.imagination_compile_chunk_size : (chunk_index + 1)
+                        * self.imagination_compile_chunk_size
+                    ],
                 )
                 for index, values in enumerate(chunk_states):
                     state_chunks[index].append(values)
@@ -1727,6 +1826,13 @@ class SuperMimicAlgorithm:
             for imagined_state in states[:-1]:
                 for value in imagined_state:
                     value.retain_grad()
+        wrench_parameters = (
+            []
+            if self.wrench_controller is None
+            else list(self.wrench_controller.parameters())
+        )
+        if self.wrench_optimizer is not None:
+            self.wrench_optimizer.zero_grad(set_to_none=True)
         if self.mixed_tasks:
             motion_mask = ~initial_teleop_task.bool()
             teleop_mask = initial_teleop_task.bool()
@@ -1810,17 +1916,29 @@ class SuperMimicAlgorithm:
                 else torch.zeros((), device=self.device)
             )
             teleop_gradient_norm = nn.utils.clip_grad_norm_(teleop_parameters, 1.0)
+            wrench_gradient_norm = (
+                nn.utils.clip_grad_norm_(wrench_parameters, 1.0)
+                if wrench_parameters
+                else torch.zeros((), device=self.device)
+            )
             nn.utils.clip_grad_value_(motion_parameters, 0.1)
             if sparse_parameters:
                 nn.utils.clip_grad_value_(sparse_parameters, 0.1)
             nn.utils.clip_grad_value_(teleop_parameters, 0.1)
-            gradient_norm = torch.maximum(motion_gradient_norm, teleop_gradient_norm)
+            if wrench_parameters:
+                nn.utils.clip_grad_value_(wrench_parameters, 0.1)
+            gradient_norm = torch.maximum(
+                torch.maximum(motion_gradient_norm, teleop_gradient_norm),
+                wrench_gradient_norm,
+            )
             if torch.isfinite(motion_gradient_norm) and torch.isfinite(
                 sparse_gradient_norm
             ):
                 self.policy_optimizer.step()
             if torch.isfinite(teleop_gradient_norm):
                 self.teleop_optimizer.step()
+            if self.wrench_optimizer is not None and torch.isfinite(wrench_gradient_norm):
+                self.wrench_optimizer.step()
             policy_loss = joint_policy_loss + float(
                 self.cfg.get("velocity_alignment_weight", 0.1)
             ) * alignment_loss + self.sparse_alignment_weight * sparse_alignment_loss
@@ -1867,15 +1985,25 @@ class SuperMimicAlgorithm:
                 if sparse_parameters
                 else torch.zeros((), device=self.device)
             )
+            wrench_gradient_norm = (
+                nn.utils.clip_grad_norm_(wrench_parameters, 1.0)
+                if wrench_parameters
+                else torch.zeros((), device=self.device)
+            )
             nn.utils.clip_grad_value_(motion_parameters, 0.1)
             if sparse_parameters:
                 nn.utils.clip_grad_value_(sparse_parameters, 0.1)
+            if wrench_parameters:
+                nn.utils.clip_grad_value_(wrench_parameters, 0.1)
+                gradient_norm = torch.maximum(gradient_norm, wrench_gradient_norm)
             if self.sparse_reference_training:
                 gradient_norm = sparse_gradient_norm
             if torch.isfinite(gradient_norm) and torch.isfinite(
                 sparse_gradient_norm
             ):
                 self.policy_optimizer.step()
+            if self.wrench_optimizer is not None and torch.isfinite(wrench_gradient_norm):
+                self.wrench_optimizer.step()
         self._update_policy_ema()
         self._requires_grad(self.world_model, True)
         self._requires_grad(self.critic, True)
@@ -2141,6 +2269,8 @@ class SuperMimicAlgorithm:
             "robot_spec": self.robot_spec.to_dict(),
             "mixed_tasks": self.mixed_tasks,
             "sparse_reference_training": self.sparse_reference_training,
+            "learned_wrench": self.learned_wrench,
+            "wrench_spec": self.wrench_spec,
             "reference_action_skip": bool(
                 self.cfg.get("reference_action_skip", False)
             ),
@@ -2156,6 +2286,13 @@ class SuperMimicAlgorithm:
             "critic_optimizer": self.critic_optimizer.state_dict(),
             "context_norm": None if self.context_norm is None else self.context_norm.state_dict(),
         }
+        if self.wrench_controller is not None:
+            state.update(
+                {
+                    "wrench_controller": self.wrench_controller.state_dict(),
+                    "wrench_optimizer": self.wrench_optimizer.state_dict(),
+                }
+            )
         if self.mixed_tasks:
             state.update(
                 {
@@ -2275,6 +2412,23 @@ class SuperMimicAlgorithm:
                 f"checkpoint={saved_sparse_training}, "
                 f"current={self.sparse_reference_training}."
             )
+        saved_learned_wrench = bool(state.get("learned_wrench", False))
+        if saved_learned_wrench != self.learned_wrench:
+            raise ValueError(
+                "Checkpoint learned-wrench mode does not match the current environment: "
+                f"checkpoint={saved_learned_wrench}, current={self.learned_wrench}."
+            )
+        saved_wrench_spec = state.get("wrench_spec", self.wrench_spec)
+        comparable_wrench_spec = {
+            "body_names": tuple(saved_wrench_spec.get("body_names", ())),
+            "force_limit": float(saved_wrench_spec.get("force_limit", 0.0)),
+            "torque_limit": float(saved_wrench_spec.get("torque_limit", 0.0)),
+        }
+        if comparable_wrench_spec != self.wrench_spec:
+            raise ValueError(
+                "Checkpoint wrench body order or physical limits do not match the current task: "
+                f"checkpoint={comparable_wrench_spec}, current={self.wrench_spec}."
+            )
         saved_reference_action_skip = bool(state.get("reference_action_skip", False))
         current_reference_action_skip = bool(
             self.cfg.get("reference_action_skip", False)
@@ -2299,6 +2453,8 @@ class SuperMimicAlgorithm:
             self.recovery_amp.load_state_dict(state["recovery_amp"], load_optimizers=load_optimizers)
         self.world_model.load_state_dict(state["world_model"])
         self.policy.load_state_dict(state.get("policy_online", state["policy"]))
+        if self.wrench_controller is not None:
+            self.wrench_controller.load_state_dict(state["wrench_controller"])
         if self.policy_ema is not None:
             self.policy_ema.load_state_dict(state.get("policy", self.policy.state_dict()))
             self.policy_ema_updates = int(state.get("policy_ema_updates", 1))
@@ -2329,3 +2485,5 @@ class SuperMimicAlgorithm:
                 self.velocity_critic_optimizer.load_state_dict(
                     state["velocity_critic_optimizer"]
                 )
+            if self.wrench_optimizer is not None:
+                self.wrench_optimizer.load_state_dict(state["wrench_optimizer"])

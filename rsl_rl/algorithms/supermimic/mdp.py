@@ -30,6 +30,7 @@ class SuperMimicRobotSpec:
     actuator_delay_groups: tuple[str, ...] = ()
     observation_error_dim: int = 0
     sparse_goal_dim: int = 0
+    auxiliary_control_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_joints <= 0:
@@ -42,6 +43,8 @@ class SuperMimicRobotSpec:
             raise ValueError("SuperMimic observation error dimension must be non-negative.")
         if self.sparse_goal_dim < 0:
             raise ValueError("SuperMimic sparse goal dimension must be non-negative.")
+        if self.auxiliary_control_dim < 0:
+            raise ValueError("SuperMimic auxiliary control dimension must be non-negative.")
 
     @property
     def state_dim(self) -> int:
@@ -99,6 +102,8 @@ class SuperMimicRobotSpec:
             value["observation_error_dim"] = self.observation_error_dim
         if self.sparse_goal_dim:
             value["sparse_goal_dim"] = self.sparse_goal_dim
+        if self.auxiliary_control_dim:
+            value["auxiliary_control_dim"] = self.auxiliary_control_dim
         return value
 
     @classmethod
@@ -112,6 +117,7 @@ class SuperMimicRobotSpec:
             actuator_delay_groups=tuple(value.get("actuator_delay_groups", ())),
             observation_error_dim=int(value.get("observation_error_dim", 0)),
             sparse_goal_dim=int(value.get("sparse_goal_dim", 0)),
+            auxiliary_control_dim=int(value.get("auxiliary_control_dim", 0)),
         )
 
 

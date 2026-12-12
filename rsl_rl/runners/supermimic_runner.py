@@ -65,6 +65,7 @@ _TENSORBOARD_TAGS = {
     "soft_termination_end_effector": "Termination/soft_termination_end_effector",
     "tracking_error": "Tracking/tracking_error",
     "sampling_mean_tracking_error": "Sampling/sampling_mean_tracking_error",
+    "wrench_assistance_ratio": "Wrench/assistance_ratio",
     "recovery_amp_loss": "AMP/recovery_amp_loss",
     "recovery_amp_reward": "AMP/recovery_amp_reward",
     "iterations_per_second": "Perf/iterations_per_second",
@@ -201,6 +202,7 @@ class SuperMimicRunner:
             actuator_delay_groups=actuator_delay_groups,
             observation_error_dim=self.motion.keypoint_error_dim,
             sparse_goal_dim=self.motion.sparse_reference_dim,
+            auxiliary_control_dim=int(self.unwrapped.supermimic_wrench.shape[-1]),
         )
         if self.action_term.action_dim != self.robot_spec.num_joints:
             raise ValueError(
@@ -373,6 +375,15 @@ class SuperMimicRunner:
         self.algorithm_cfg["reference_action_skip"] = bool(
             getattr(self.action_term.cfg, "reference_action_skip", False)
         )
+        self.algorithm_cfg["wrench_body_names"] = tuple(
+            self.unwrapped.cfg.learned_wrench_body_names
+        )
+        self.algorithm_cfg["wrench_force_limit"] = float(
+            self.unwrapped.cfg.learned_wrench_force_limit
+        )
+        self.algorithm_cfg["wrench_torque_limit"] = float(
+            self.unwrapped.cfg.learned_wrench_torque_limit
+        )
         task_switch_mean = self.unwrapped.cfg.task_switch_mean_time_s
         self.algorithm_cfg["task_switch_probability"] = (
             0.0
@@ -400,9 +411,23 @@ class SuperMimicRunner:
             )
         if self.robot_spec.sparse_goal_dim:
             print(
-                "[INFO] SuperMimic sparse reference encoder: 51-D single-frame "
-                "pelvis/head/wrist/ankle input -> shared 32-D latent."
+                "[INFO] SuperMimic sparse reference encoder: "
+                f"{self.robot_spec.sparse_goal_dim}-D multi-frame pelvis/head/wrist/ankle "
+                "input -> shared 32-D latent."
             )
+        if self.robot_spec.auxiliary_control_dim:
+            print(
+                "[INFO] SuperMimic learned wrench control: "
+                f"{self.robot_spec.auxiliary_control_dim}-D body-local force/torque input "
+                "is recorded in replay and passed to the world model."
+            )
+            if self.motion.cfg.wrench_curriculum_enabled:
+                print(
+                    "[INFO] SuperMimic wrench curriculum: per-bin episode-return gate, "
+                    f"full assist <= {self.motion.cfg.wrench_curriculum_full_assist_return:.2f}, "
+                    f"zero assist >= {self.motion.cfg.wrench_curriculum_zero_assist_return:.2f}, "
+                    f"minimum samples={self.motion.cfg.wrench_curriculum_min_bin_samples}."
+                )
         if self.mixed_tasks:
             print(
                 "[INFO] SuperMimic initial mixed allocation: "
@@ -434,6 +459,12 @@ class SuperMimicRunner:
         self._csv_file = None
         self._csv_writer = None
         self._real_observation = None
+        self._wrench_assistance_gate = torch.ones(
+            self.env.num_envs, 1, device=self.device
+        )
+        self._wrench_assistance_bin = torch.full(
+            (self.env.num_envs,), -1, dtype=torch.long, device=self.device
+        )
 
     def add_git_repo_to_log(self, repo_file_path: str) -> None:
         self.git_status_repos.append(repo_file_path)
@@ -501,6 +532,33 @@ class SuperMimicRunner:
                 -float(self.cfg["clip_actions"]),
                 float(self.cfg["clip_actions"]),
             )
+            auxiliary_control = self.algorithm.predict_auxiliary_control(
+                state, action, goal
+            )
+            if auxiliary_control.shape[-1]:
+                assistance_bin = self.motion.wrench_assistance_bin_ids(frame)
+                refresh_gate = fresh | (assistance_bin != self._wrench_assistance_bin)
+                sampled_gate = (
+                    torch.rand(self.env.num_envs, device=self.device)
+                    < self.motion.wrench_assistance_probability(frame)
+                ).to(auxiliary_control.dtype)[:, None]
+                self._wrench_assistance_gate = torch.where(
+                    refresh_gate[:, None], sampled_gate, self._wrench_assistance_gate
+                )
+                self._wrench_assistance_bin = torch.where(
+                    refresh_gate, assistance_bin, self._wrench_assistance_bin
+                )
+                auxiliary_control = torch.clamp(
+                    auxiliary_control
+                    + float(self.algorithm_cfg.get("wrench_action_noise", 0.0))
+                    * torch.randn_like(auxiliary_control),
+                    -1.0,
+                    1.0,
+                ) * self._wrench_assistance_gate
+                self.unwrapped.set_supermimic_wrench(auxiliary_control)
+                statistics.add(
+                    "wrench_assistance_ratio", self._wrench_assistance_gate.mean()
+                )
             real_observation, reward, done, extras = self.env.step(action)
             transition_info = extras.get("supermimic")
             if transition_info is None:
@@ -518,6 +576,7 @@ class SuperMimicRunner:
                 "a": action,
                 "a_prev": previous_action,
                 "xi": context,
+                "u": auxiliary_control,
                 "r": reward,
                 "f": frame,
                 "reference_yaw_rotation": reference_yaw_rotation.to(torch.float16),
@@ -651,6 +710,8 @@ class SuperMimicRunner:
             "actor_learning_rate",
             "critic_learning_rate",
         ]
+        if self.robot_spec.auxiliary_control_dim:
+            columns += ["wrench_assistance_ratio"]
         if self.mixed_tasks:
             columns[5:5] = [
                 "training_stage", "velocity_warmup_completed",
@@ -710,6 +771,7 @@ class SuperMimicRunner:
             "world_model_learning_rate": self.algorithm.current_world_model_learning_rate,
             "actor_learning_rate": self.algorithm.current_actor_learning_rate,
             "critic_learning_rate": self.algorithm.current_critic_learning_rate,
+            "wrench_assistance_ratio": stats["wrench_assistance_ratio"],
         }
         self.algorithm.maybe_trigger_policy_learning_rate_decay(
             iteration, row["normalized_return"]
@@ -816,6 +878,7 @@ class SuperMimicRunner:
                 "tracking_error",
                 "recovery_amp_reward",
                 "sampling_mean_tracking_error",
+                "wrench_assistance_ratio",
             ),
             self.device,
         )

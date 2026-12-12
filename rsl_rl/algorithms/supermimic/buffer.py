@@ -25,6 +25,7 @@ class ReplayBuffer:
             "a": ((robot_spec.num_joints,), torch.float32),
             "a_prev": ((robot_spec.num_joints,), torch.float32),
             "xi": ((robot_spec.context_dim,), torch.float32),
+            "u": ((robot_spec.auxiliary_control_dim,), torch.float32),
             "r": ((), torch.float32),
             "f": ((), torch.long),
             "reference_yaw_rotation": ((3, 3), torch.float16),
@@ -49,6 +50,8 @@ class ReplayBuffer:
 
     def add(self, transition: dict[str, torch.Tensor]) -> None:
         for name in self.data:
+            if name == "u" and name not in transition and self.data[name].shape[-1] == 0:
+                continue
             self.data[name][self.pointer].copy_(transition[name])
         self.pointer = (self.pointer + 1) % self.time_steps
         self.size = min(self.size + 1, self.time_steps)
@@ -74,7 +77,7 @@ class ReplayBuffer:
         envs = env[:, None].expand_as(rows)
         output = {
             name: self.data[name][rows, envs]
-            for name in ("s", "s1", "a", "a_prev", "xi", "done")
+            for name in ("s", "s1", "a", "a_prev", "xi", "u", "done")
         }
         done = output["done"].float()
         output["mask"] = torch.cumprod(
@@ -109,6 +112,7 @@ class ReplayBuffer:
                 "a",
                 "a_prev",
                 "xi",
+                "u",
                 "f",
                 "reference_yaw_rotation",
                 "reference_translation",
