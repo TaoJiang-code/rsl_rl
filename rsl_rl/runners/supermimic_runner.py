@@ -65,7 +65,7 @@ _TENSORBOARD_TAGS = {
     "soft_termination_end_effector": "Termination/soft_termination_end_effector",
     "tracking_error": "Tracking/tracking_error",
     "sampling_mean_tracking_error": "Sampling/sampling_mean_tracking_error",
-    "wrench_assistance_ratio": "Wrench/assistance_ratio",
+    "wrench_assistance_ratio": "Wrench/mean_applied_scale",
     "recovery_amp_loss": "AMP/recovery_amp_loss",
     "recovery_amp_reward": "AMP/recovery_amp_reward",
     "iterations_per_second": "Perf/iterations_per_second",
@@ -430,9 +430,14 @@ class SuperMimicRunner:
             )
             if self.motion.cfg.wrench_curriculum_enabled:
                 print(
-                    "[INFO] SuperMimic wrench curriculum: per-bin episode-return gate, "
-                    f"full assist <= {self.motion.cfg.wrench_curriculum_full_assist_return:.2f}, "
-                    f"zero assist >= {self.motion.cfg.wrench_curriculum_zero_assist_return:.2f}, "
+                    "[INFO] SuperMimic wrench curriculum: record-only per-bin "
+                    "sampling-termination EMA, "
+                    f"zero assist <= "
+                    f"{self.motion.cfg.wrench_curriculum_zero_assist_termination_rate:.1%}, "
+                    f"full assist >= "
+                    f"{self.motion.cfg.wrench_curriculum_full_assist_termination_rate:.1%}, "
+                    f"EMA alpha="
+                    f"{self.motion.cfg.wrench_curriculum_termination_ema_alpha:.3f}, "
                     f"minimum samples={self.motion.cfg.wrench_curriculum_min_bin_samples}."
                 )
         if self.mixed_tasks:
@@ -545,11 +550,13 @@ class SuperMimicRunner:
             if auxiliary_control.shape[-1]:
                 assistance_bin = self.motion.wrench_assistance_bin_ids(frame)
                 refresh_gate = fresh | (assistance_bin != self._wrench_assistance_bin)
-                sampled_gate = (
+                sampled_enabled = (
                     torch.rand(self.env.num_envs, device=self.device)
-                    < self.motion.wrench_assistance_probability(frame)
-                    * float(self.unwrapped.cfg.learned_wrench_env_fraction)
+                    < float(self.unwrapped.cfg.learned_wrench_env_fraction)
                 ).to(auxiliary_control.dtype)[:, None]
+                sampled_gate = sampled_enabled * self.motion.wrench_assistance_scale(
+                    frame
+                )[:, None]
                 self._wrench_assistance_gate = torch.where(
                     refresh_gate[:, None], sampled_gate, self._wrench_assistance_gate
                 )

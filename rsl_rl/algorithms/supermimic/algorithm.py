@@ -1040,24 +1040,20 @@ class SuperMimicAlgorithm:
 
     @torch.no_grad()
     def sample_auxiliary_control_schedule(self, frame):
-        """Sample a gate on each bin boundary and hold it within the bin."""
+        """Sample assistance and its curriculum scale at each bin boundary."""
         gates = []
         previous_bin = self.motion.wrench_assistance_bin_ids(frame)
-        probability = (
-            self.motion.wrench_assistance_probability(frame)
-            * self.wrench_env_fraction
-        )
-        gate = (torch.rand_like(probability) < probability).to(probability.dtype)[:, None]
+        scale = self.motion.wrench_assistance_scale(frame)
+        enabled = (torch.rand_like(scale) < self.wrench_env_fraction).to(scale.dtype)
+        gate = (enabled * scale)[:, None]
         for step in range(self.horizon):
             step_frame = frame + step
             step_bin = self.motion.wrench_assistance_bin_ids(step_frame)
-            step_probability = (
-                self.motion.wrench_assistance_probability(step_frame)
-                * self.wrench_env_fraction
-            )
-            candidate = (
-                torch.rand_like(step_probability) < step_probability
-            ).to(step_probability.dtype)[:, None]
+            step_scale = self.motion.wrench_assistance_scale(step_frame)
+            step_enabled = (
+                torch.rand_like(step_scale) < self.wrench_env_fraction
+            ).to(step_scale.dtype)
+            candidate = (step_enabled * step_scale)[:, None]
             gate = torch.where((step_bin != previous_bin)[:, None], candidate, gate)
             gates.append(gate)
             previous_bin = step_bin
