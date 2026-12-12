@@ -77,6 +77,9 @@ class SuperMimicAlgorithm:
             "force_limit": float(cfg.get("wrench_force_limit", 0.0)),
             "torque_limit": float(cfg.get("wrench_torque_limit", 0.0)),
         }
+        self.wrench_env_fraction = float(cfg.get("wrench_env_fraction", 1.0))
+        if not 0.0 <= self.wrench_env_fraction <= 1.0:
+            raise ValueError("wrench_env_fraction must be in [0, 1].")
         if self.learned_wrench:
             if 6 * len(self.wrench_spec["body_names"]) != self.robot_spec.auxiliary_control_dim:
                 raise ValueError("Each learned-wrench body must contribute exactly 6 values.")
@@ -1040,12 +1043,18 @@ class SuperMimicAlgorithm:
         """Sample a gate on each bin boundary and hold it within the bin."""
         gates = []
         previous_bin = self.motion.wrench_assistance_bin_ids(frame)
-        probability = self.motion.wrench_assistance_probability(frame)
+        probability = (
+            self.motion.wrench_assistance_probability(frame)
+            * self.wrench_env_fraction
+        )
         gate = (torch.rand_like(probability) < probability).to(probability.dtype)[:, None]
         for step in range(self.horizon):
             step_frame = frame + step
             step_bin = self.motion.wrench_assistance_bin_ids(step_frame)
-            step_probability = self.motion.wrench_assistance_probability(step_frame)
+            step_probability = (
+                self.motion.wrench_assistance_probability(step_frame)
+                * self.wrench_env_fraction
+            )
             candidate = (
                 torch.rand_like(step_probability) < step_probability
             ).to(step_probability.dtype)[:, None]

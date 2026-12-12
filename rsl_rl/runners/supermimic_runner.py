@@ -384,6 +384,9 @@ class SuperMimicRunner:
         self.algorithm_cfg["wrench_torque_limit"] = float(
             self.unwrapped.cfg.learned_wrench_torque_limit
         )
+        self.algorithm_cfg["wrench_env_fraction"] = float(
+            self.unwrapped.cfg.learned_wrench_env_fraction
+        )
         task_switch_mean = self.unwrapped.cfg.task_switch_mean_time_s
         self.algorithm_cfg["task_switch_probability"] = (
             0.0
@@ -416,10 +419,14 @@ class SuperMimicRunner:
                 "input -> shared 32-D latent."
             )
         if self.robot_spec.auxiliary_control_dim:
+            wrench_env_fraction = float(self.unwrapped.cfg.learned_wrench_env_fraction)
+            if not 0.0 <= wrench_env_fraction <= 1.0:
+                raise ValueError("learned_wrench_env_fraction must be in [0, 1].")
             print(
                 "[INFO] SuperMimic learned wrench control: "
                 f"{self.robot_spec.auxiliary_control_dim}-D body-local force/torque input "
-                "is recorded in replay and passed to the world model."
+                "is recorded in replay and passed to the world model; "
+                f"per-bin enabled share={wrench_env_fraction:.0%}."
             )
             if self.motion.cfg.wrench_curriculum_enabled:
                 print(
@@ -541,6 +548,7 @@ class SuperMimicRunner:
                 sampled_gate = (
                     torch.rand(self.env.num_envs, device=self.device)
                     < self.motion.wrench_assistance_probability(frame)
+                    * float(self.unwrapped.cfg.learned_wrench_env_fraction)
                 ).to(auxiliary_control.dtype)[:, None]
                 self._wrench_assistance_gate = torch.where(
                     refresh_gate[:, None], sampled_gate, self._wrench_assistance_gate
