@@ -161,3 +161,16 @@ def yaw_mat(matrix: torch.Tensor) -> torch.Tensor:
 
 def mat_to_6d(matrix: torch.Tensor) -> torch.Tensor:
     return matrix[..., :, :2].reshape(matrix.shape[:-2] + (6,))
+
+
+def sixd_to_mat(value: torch.Tensor) -> torch.Tensor:
+    """Convert the first two rotation columns to an orthonormal matrix."""
+    columns = value.reshape(value.shape[:-1] + (3, 2))
+    first = F.normalize(columns[..., 0], dim=-1)
+    second_raw = columns[..., 1]
+    second = F.normalize(
+        second_raw - (first * second_raw).sum(-1, keepdim=True) * first,
+        dim=-1,
+    )
+    third = torch.cross(first, second, dim=-1)
+    return torch.stack((first, second, third), dim=-1)

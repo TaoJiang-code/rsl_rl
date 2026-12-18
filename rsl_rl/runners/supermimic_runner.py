@@ -31,6 +31,7 @@ _TENSORBOARD_TAGS = {
     "teleop_policy_loss": "Loss/teleop_policy_loss",
     "alignment_loss": "Loss/alignment_loss",
     "sparse_alignment_loss": "Loss/sparse_alignment_loss",
+    "trajectory_reconstruction_loss": "Loss/trajectory_reconstruction_loss",
     "switch_action_continuity_loss": "Loss/switch_action_continuity_loss",
     "motion_critic_loss": "Loss/motion_critic_loss",
     "velocity_critic_loss": "Loss/velocity_critic_loss",
@@ -366,6 +367,14 @@ class SuperMimicRunner:
             observation_noise=observation_noise,
             actuator_delay_resample_ranges=actuator_delay_resample_ranges,
             keypoint_error_body_names=tuple(self.motion.cfg.keypoint_error_body_names),
+            trajectory_body_names=tuple(
+                self.algorithm_cfg.get("trajectory_body_names", ())
+            ),
+            trajectory_frames=(
+                algorithm_goal_frames
+                if bool(self.algorithm_cfg.get("trajectory_feedback", False))
+                else 0
+            ),
         )
         self.algorithm_cfg["recovery_window_steps"] = max(
             1, round(self.motion.cfg.recovery_window_s / self.unwrapped.step_dt)
@@ -417,6 +426,13 @@ class SuperMimicRunner:
                 "[INFO] SuperMimic sparse reference encoder: "
                 f"{self.robot_spec.sparse_goal_dim}-D multi-frame pelvis/head/wrist/ankle "
                 "input -> shared 32-D latent."
+            )
+        if self.algorithm.trajectory_feedback:
+            print(
+                "[INFO] SuperMimic trajectory feedback: 32-D latent -> "
+                f"{self.mdp.trajectory_frames}x4x9 trajectory head; decoder receives "
+                f"{self.mdp.trajectory_error_dim}-D direct FK error. Real and imagined "
+                "states recompute all future-frame errors at every control step."
             )
         if self.robot_spec.auxiliary_control_dim:
             wrench_env_fraction = float(self.unwrapped.cfg.learned_wrench_env_fraction)
@@ -515,6 +531,7 @@ class SuperMimicRunner:
             velocity_time_left = None
             teleop_goal = None
             teleop_task = None
+            trajectory_tracking_error = None
             if self.mixed_tasks:
                 teleop_task = (~self.unwrapped.supermimic_motion_task_mask).clone()
                 velocity_command = self.unwrapped.command_manager.get_command(
@@ -536,6 +553,13 @@ class SuperMimicRunner:
             ):
                 action = self.algorithm.policy.forward_sparse(
                     self.observation_history, sparse_goal
+                )
+            elif self.algorithm.trajectory_feedback:
+                action, trajectory_tracking_error = self.algorithm.real_policy_action(
+                    state,
+                    self.observation_history,
+                    frame,
+                    goal,
                 )
             else:
                 action = self.algorithm.policy(self.observation_history, goal)
@@ -628,6 +652,7 @@ class SuperMimicRunner:
                 sparse_goal=sparse_goal,
                 teleop_goal=teleop_goal,
                 teleop_task=teleop_task,
+                trajectory_tracking_error=trajectory_tracking_error,
             )
             self.sim_steps += self.env.num_envs
             statistics.add("sim_reward", reward.mean() / 0.1)
@@ -727,6 +752,8 @@ class SuperMimicRunner:
         ]
         if self.robot_spec.auxiliary_control_dim:
             columns += ["wrench_assistance_ratio"]
+        if self.algorithm.trajectory_feedback:
+            columns += ["trajectory_reconstruction_loss"]
         if self.mixed_tasks:
             columns[5:5] = [
                 "training_stage", "velocity_warmup_completed",
@@ -788,6 +815,10 @@ class SuperMimicRunner:
             "critic_learning_rate": self.algorithm.current_critic_learning_rate,
             "wrench_assistance_ratio": stats["wrench_assistance_ratio"],
         }
+        if self.algorithm.trajectory_feedback:
+            row["trajectory_reconstruction_loss"] = aggregate[
+                "trajectory_reconstruction_loss"
+            ]
         self.algorithm.maybe_trigger_policy_learning_rate_decay(
             iteration, row["normalized_return"]
         )
@@ -923,6 +954,7 @@ class SuperMimicRunner:
                 "teleop_policy_loss",
                 "alignment_loss",
                 "sparse_alignment_loss",
+                "trajectory_reconstruction_loss",
                 "switch_action_continuity_loss",
                 "critic_loss",
                 "motion_critic_loss",

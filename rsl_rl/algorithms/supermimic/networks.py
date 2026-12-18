@@ -288,6 +288,9 @@ class Policy(nn.Module):
         sparse_goal_dim: int | None = None,
         reference_action_skip: tuple[int, torch.Tensor, torch.Tensor] | None = None,
         observation_error_dim: int = 0,
+        trajectory_target_dim: int = 0,
+        trajectory_error_dim: int = 0,
+        trajectory_head_hidden_dims: tuple[int, ...] = (256, 256),
     ):
         super().__init__()
         self.obs_dim = obs_dim
@@ -297,8 +300,14 @@ class Policy(nn.Module):
         self.teleop_goal_dim = teleop_goal_dim
         self.sparse_goal_dim = sparse_goal_dim
         self.observation_error_dim = int(observation_error_dim)
+        self.trajectory_target_dim = int(trajectory_target_dim)
+        self.trajectory_error_dim = int(trajectory_error_dim)
         if not 0 <= self.observation_error_dim < obs_dim:
             raise ValueError("Policy observation_error_dim must be in [0, obs_dim).")
+        if (self.trajectory_target_dim == 0) != (self.trajectory_error_dim == 0):
+            raise ValueError(
+                "Trajectory targets and explicit tracking errors must be enabled together."
+            )
         self.motion_reference_action_offset = -1
         if reference_action_skip is not None:
             offset, default_joint_position, action_scale = reference_action_skip
@@ -331,12 +340,21 @@ class Policy(nn.Module):
             if sparse_goal_dim is None
             else mlp(sparse_goal_dim, [2048, 1024, 512, 256], latent_dim)
         )
+        self.trajectory_head = (
+            None
+            if self.trajectory_target_dim == 0
+            else mlp(
+                latent_dim,
+                list(trajectory_head_hidden_dims),
+                self.trajectory_target_dim,
+            )
+        )
         decoder_observation_dim = (
             (obs_dim - self.observation_error_dim) * history_length
             + self.observation_error_dim
         )
         self.decoder = mlp(
-            latent_dim + decoder_observation_dim,
+            latent_dim + decoder_observation_dim + self.trajectory_error_dim,
             [2048, 1024, 512, 256],
             action_dim,
         )
@@ -351,8 +369,18 @@ class Policy(nn.Module):
         self.sparse_goal_norm = (
             None if sparse_goal_dim is None else RunningNorm(sparse_goal_dim)
         )
+        self.trajectory_error_norm = (
+            None
+            if self.trajectory_error_dim == 0
+            else RunningNorm(self.trajectory_error_dim)
+        )
 
-    def _decode(self, observation_history: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+    def _decode(
+        self,
+        observation_history: torch.Tensor,
+        latent: torch.Tensor,
+        tracking_error: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         observation = self.obs_norm(observation_history)
         if self.observation_error_dim:
             error = observation[..., -1, -self.observation_error_dim :]
@@ -365,7 +393,19 @@ class Policy(nn.Module):
             )
         else:
             observation = observation.flatten(-2)
-        return run_mlp(self.decoder, torch.cat((latent, observation), -1))
+        values = [latent, observation]
+        if self.trajectory_error_dim:
+            if tracking_error is None:
+                raise ValueError(
+                    "Trajectory-feedback policy requires an explicit tracking error."
+                )
+            if tracking_error.shape[-1] != self.trajectory_error_dim:
+                raise ValueError(
+                    f"Tracking error has {tracking_error.shape[-1]} values, expected "
+                    f"{self.trajectory_error_dim}."
+                )
+            values.append(self.trajectory_error_norm(tracking_error))
+        return run_mlp(self.decoder, torch.cat(values, -1))
 
     def _apply_reference_action_skip(
         self,
@@ -397,10 +437,39 @@ class Policy(nn.Module):
             run_mlp(self.sparse_encoder, self.sparse_goal_norm(sparse_goal))
         )
 
-    def decode(self, observation_history: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
-        return self._decode(observation_history, latent)
+    def reconstruct_trajectory(self, latent: torch.Tensor) -> torch.Tensor:
+        if self.trajectory_head is None:
+            raise RuntimeError("This SuperMimic policy has no trajectory head.")
+        return run_mlp(self.trajectory_head, latent)
+
+    def decode(
+        self,
+        observation_history: torch.Tensor,
+        latent: torch.Tensor,
+        tracking_error: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._decode(observation_history, latent, tracking_error)
+
+    def forward_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        residual = self._decode(
+            observation_history,
+            self.encode_motion(goal),
+            tracking_error,
+        )
+        return self._apply_reference_action_skip(
+            residual, goal, self.motion_reference_action_offset
+        )
 
     def forward(self, observation_history: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
+        if self.trajectory_error_dim:
+            raise RuntimeError(
+                "Trajectory-feedback policy requires forward_with_tracking_error()."
+            )
         residual = self._decode(observation_history, self.encode_motion(goal))
         return self._apply_reference_action_skip(
             residual, goal, self.motion_reference_action_offset

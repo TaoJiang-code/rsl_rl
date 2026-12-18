@@ -14,6 +14,7 @@ from .rotations import (
     quat_to_mat,
     rot_angle_sq,
     so3_log,
+    sixd_to_mat,
     yaw_mat,
 )
 
@@ -239,6 +240,8 @@ class SuperMimicMDP:
         observation_noise: torch.Tensor | None = None,
         actuator_delay_resample_ranges: tuple[tuple[int, int, int] | None, ...] = (),
         keypoint_error_body_names: tuple[str, ...] = (),
+        trajectory_body_names: tuple[str, ...] = (),
+        trajectory_frames: int = 0,
     ):
         self.kinematics = kinematics
         self.motion = motion
@@ -265,6 +268,32 @@ class SuperMimicMDP:
             raise ValueError("An observation error dimension requires keypoint-error bodies.")
         self.keypoint_error_body_ids = tuple(
             tracked_body_names.index(name) for name in keypoint_error_body_names
+        )
+        missing_trajectory_bodies = set(trajectory_body_names).difference(
+            tracked_body_names
+        )
+        if missing_trajectory_bodies:
+            raise ValueError(
+                "SuperMimic trajectory-head bodies are not tracked: "
+                f"{sorted(missing_trajectory_bodies)}."
+            )
+        if trajectory_body_names and len(trajectory_body_names) != 4:
+            raise ValueError(
+                "SuperMimic trajectory feedback requires left/right wrists and ankles."
+            )
+        if bool(trajectory_body_names) != (int(trajectory_frames) > 0):
+            raise ValueError(
+                "Trajectory body names and a positive trajectory horizon must be configured together."
+            )
+        self.trajectory_body_ids = tuple(
+            tracked_body_names.index(name) for name in trajectory_body_names
+        )
+        self.trajectory_frames = int(trajectory_frames)
+        self.trajectory_target_dim = self.trajectory_frames * len(
+            self.trajectory_body_ids
+        ) * 9
+        self.trajectory_error_dim = (
+            self.trajectory_frames * len(self.trajectory_body_ids) * 6
         )
         missing = set(end_effector_body_names).difference(tracked_body_names)
         if missing:
@@ -328,6 +357,64 @@ class SuperMimicMDP:
 
     def sparse_goal(self, frame: torch.Tensor) -> torch.Tensor:
         return self.motion.sparse_goal(frame)
+
+    def trajectory_targets(self, frame: torch.Tensor) -> torch.Tensor:
+        """Return K wrist/ankle poses in the current reference-root heading frame."""
+        if not self.trajectory_body_ids:
+            return frame.new_empty(frame.shape + (0,), dtype=torch.float32)
+        future = self.motion.future_frames(frame, self.trajectory_frames)
+        current_root_p = self.motion.body_pos_w[frame, 0]
+        current_root_r = quat_to_mat(self.motion.body_quat_w[frame, 0])
+        heading_t = yaw_mat(current_root_r).transpose(-1, -2)
+        ids = self.trajectory_body_ids
+        target_p = self.motion.body_pos_w[future][..., ids, :]
+        target_r = quat_to_mat(self.motion.body_quat_w[future][..., ids, :])
+        target_p = mat33_vec(
+            heading_t[:, None, None],
+            target_p - current_root_p[:, None, None],
+        )
+        target_r = mat33_mul(heading_t[:, None, None], target_r)
+        return torch.cat((target_p, mat_to_6d(target_r)), dim=-1).flatten(-3)
+
+    def measured_trajectory_poses(self, state) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run FK and express measured wrist/ankle poses in the robot heading frame."""
+        if not self.trajectory_body_ids:
+            raise RuntimeError("Trajectory feedback is not configured for this task.")
+        p, rotation, v, w, q, qd = state
+        body_p, body_r, _, _ = self.kinematics.forward(p, rotation, v, w, q, qd)
+        ids = self.trajectory_body_ids
+        heading_t = yaw_mat(rotation).transpose(-1, -2)
+        measured_p = mat33_vec(
+            heading_t.unsqueeze(-3), body_p[..., ids, :] - p.unsqueeze(-2)
+        )
+        measured_r = mat33_mul(heading_t.unsqueeze(-3), body_r[..., ids, :, :])
+        return measured_p, measured_r
+
+    def trajectory_tracking_error(
+        self,
+        state,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute K-frame target-minus-current wrist/ankle pose errors."""
+        body_count = len(self.trajectory_body_ids)
+        expected = self.trajectory_frames * body_count * 9
+        if targets.shape[-1] != expected:
+            raise ValueError(
+                f"Trajectory target has {targets.shape[-1]} values, expected {expected}."
+            )
+        targets = targets.reshape(
+            targets.shape[:-1] + (self.trajectory_frames, body_count, 9)
+        )
+        target_p = targets[..., :3]
+        target_r = sixd_to_mat(targets[..., 3:9])
+        measured_p, measured_r = self.measured_trajectory_poses(state)
+        measured_p = measured_p.unsqueeze(-3)
+        measured_r = measured_r.unsqueeze(-4)
+        position_error = target_p - measured_p
+        orientation_error = so3_log(
+            mat33_mul(measured_r.transpose(-1, -2), target_r)
+        )
+        return torch.cat((position_error, orientation_error), dim=-1).flatten(-3)
 
     def teleop_goal(
         self,

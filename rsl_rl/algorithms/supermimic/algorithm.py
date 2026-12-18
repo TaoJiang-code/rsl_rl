@@ -19,7 +19,7 @@ from .mdp import (
 )
 from .networks import Critic, Policy, RunningNorm, WorldModel, WrenchController
 from . import networks
-from .rotations import mat33_mul
+from .rotations import mat33_mul, rot_angle_sq, sixd_to_mat
 
 
 class SuperMimicAlgorithm:
@@ -67,6 +67,17 @@ class SuperMimicAlgorithm:
         self.sparse_reference_training = bool(
             cfg.get("sparse_reference_training", False)
         )
+        self.trajectory_feedback = bool(cfg.get("trajectory_feedback", False))
+        self.trajectory_reconstruction_weight = float(
+            cfg.get("trajectory_reconstruction_weight", 1.0)
+        )
+        self.trajectory_reconstructed_target_probability = float(
+            cfg.get("trajectory_reconstructed_target_probability", 0.5)
+        )
+        if not 0.0 <= self.trajectory_reconstructed_target_probability <= 1.0:
+            raise ValueError(
+                "trajectory_reconstructed_target_probability must be in [0, 1]."
+            )
         self.learned_wrench = self.robot_spec.auxiliary_control_dim > 0
         if self.learned_wrench != bool(cfg.get("learned_wrench", False)):
             raise ValueError(
@@ -88,6 +99,14 @@ class SuperMimicAlgorithm:
         if self.mixed_tasks and self.sparse_reference_training:
             raise ValueError(
                 "Mixed teleop and sparse-reference adaptation must use separate runs."
+            )
+        if self.trajectory_feedback and (self.mixed_tasks or self.sparse_reference_training):
+            raise ValueError(
+                "Trajectory feedback currently supports joint full-reference training only."
+            )
+        if self.trajectory_feedback != bool(self.mdp.trajectory_target_dim):
+            raise ValueError(
+                "SuperMimic environment and algorithm disagree about trajectory feedback."
             )
         self.structured_world_model = bool(cfg.get("structured_world_model", False))
         self.self_imitation_weight = float(cfg.get("self_imitation_weight", 0.0))
@@ -145,6 +164,11 @@ class SuperMimicAlgorithm:
                 else None
             ),
             observation_error_dim=self.robot_spec.observation_error_dim,
+            trajectory_target_dim=self.mdp.trajectory_target_dim,
+            trajectory_error_dim=self.mdp.trajectory_error_dim,
+            trajectory_head_hidden_dims=tuple(
+                cfg.get("trajectory_head_hidden_dims", (256, 256))
+            ),
         ).to(device)
         self.wrench_controller = (
             WrenchController(
@@ -484,6 +508,7 @@ class SuperMimicAlgorithm:
         sparse_goal: torch.Tensor | None = None,
         teleop_goal: torch.Tensor | None = None,
         teleop_task: torch.Tensor | None = None,
+        trajectory_tracking_error: torch.Tensor | None = None,
     ) -> None:
         if not self.in_velocity_warmup and not self.sparse_reference_training:
             self.policy.obs_norm.update(observation)
@@ -500,6 +525,12 @@ class SuperMimicAlgorithm:
             if sparse_goal is None:
                 raise ValueError("Sparse-reference normalizer requires a sparse goal.")
             self.policy.sparse_goal_norm.update(sparse_goal)
+        if self.policy.trajectory_error_norm is not None:
+            if trajectory_tracking_error is None:
+                raise ValueError(
+                    "Trajectory-feedback normalizer requires measured tracking errors."
+                )
+            self.policy.trajectory_error_norm.update(trajectory_tracking_error)
         state = unflatten_state(transition["s"])
         next_state = unflatten_state(transition["s1"])
         if self.wrench_controller is not None:
@@ -697,6 +728,75 @@ class SuperMimicAlgorithm:
         if self.policy_ema is not None and self.policy_ema_updates > 0:
             return self.policy_ema
         return self.policy
+
+    def _trajectory_target_selection(
+        self,
+        reference_targets: torch.Tensor,
+        reconstructed_targets: torch.Tensor,
+    ) -> torch.Tensor:
+        use_reconstruction = (
+            torch.rand(
+                reference_targets.shape[:-1],
+                device=reference_targets.device,
+            )
+            < self.trajectory_reconstructed_target_probability
+        )
+        return torch.where(
+            use_reconstruction.unsqueeze(-1),
+            reconstructed_targets,
+            reference_targets,
+        )
+
+    def trajectory_reconstruction_loss(
+        self,
+        reconstructed: torch.Tensor,
+        target: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        body_count = len(self.mdp.trajectory_body_ids)
+        shape = reconstructed.shape[:-1] + (
+            self.mdp.trajectory_frames,
+            body_count,
+            9,
+        )
+        reconstructed = reconstructed.reshape(shape)
+        target = target.reshape(shape)
+        position_loss = (reconstructed[..., :3] - target[..., :3]).square().mean()
+        predicted_rotation = sixd_to_mat(reconstructed[..., 3:9])
+        target_rotation = sixd_to_mat(target[..., 3:9])
+        rotation_loss = rot_angle_sq(predicted_rotation, target_rotation).mean()
+        return position_loss + rotation_loss, position_loss, rotation_loss
+
+    def real_policy_action(
+        self,
+        state,
+        observation_history: torch.Tensor,
+        frame: torch.Tensor,
+        goal: torch.Tensor,
+        policy: Policy | None = None,
+        use_reconstructed_targets: bool | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Act from measured FK feedback; no world-model state enters this path."""
+        policy = self.policy if policy is None else policy
+        if not self.trajectory_feedback:
+            empty = goal.new_empty(goal.shape[:-1] + (0,))
+            return policy(observation_history, goal), empty
+        latent = policy.encode_motion(goal)
+        reference_targets = self.mdp.trajectory_targets(frame)
+        reconstructed_targets = policy.reconstruct_trajectory(latent)
+        if use_reconstructed_targets is True:
+            targets = reconstructed_targets
+        elif use_reconstructed_targets is False:
+            targets = reference_targets
+        else:
+            targets = self._trajectory_target_selection(
+                reference_targets, reconstructed_targets
+            )
+        tracking_error = self.mdp.trajectory_tracking_error(state, targets)
+        residual = policy.decode(observation_history, latent, tracking_error)
+        action = policy._apply_reference_action_skip(
+            residual, goal, policy.motion_reference_action_offset
+        )
+        return action, tracking_error
 
     @staticmethod
     def _rotation_vee(matrix: torch.Tensor) -> torch.Tensor:
@@ -1073,6 +1173,20 @@ class SuperMimicAlgorithm:
         if self.sparse_reference_training:
             action = self.policy.forward_sparse(
                 observation_history, self.mdp.sparse_goal(frame)
+            )
+        elif self.trajectory_feedback:
+            latent = self.policy.encode_motion(goal)
+            reference_targets = self.mdp.trajectory_targets(frame)
+            reconstructed_targets = self.policy.reconstruct_trajectory(latent)
+            targets = self._trajectory_target_selection(
+                reference_targets, reconstructed_targets
+            )
+            tracking_error = self.mdp.trajectory_tracking_error(state, targets)
+            residual = self.policy.decode(
+                observation_history, latent, tracking_error
+            )
+            action = self.policy._apply_reference_action_skip(
+                residual, goal, self.policy.motion_reference_action_offset
             )
         else:
             action = self.policy(observation_history, goal)
@@ -1534,6 +1648,13 @@ class SuperMimicAlgorithm:
             self._requires_grad(self.velocity_critic, False)
         initial_goal = self.mdp.goal(frame, self.goal_frames)
         goal = initial_goal
+        trajectory_reference_targets = None
+        trajectory_reconstructed_targets = None
+        if self.trajectory_feedback:
+            trajectory_reference_targets = self.mdp.trajectory_targets(frame)
+            trajectory_reconstructed_targets = self.policy.reconstruct_trajectory(
+                self.policy.encode_motion(initial_goal)
+            )
         initial_teleop_goal = None
         teleop_goal = None
         if self.mixed_tasks:
@@ -1757,6 +1878,18 @@ class SuperMimicAlgorithm:
             sparse_alignment_loss = (
                 sparse_predicted_latent - sparse_target_latent
             ).square().mean()
+        trajectory_reconstruction_loss = torch.zeros((), device=self.device)
+        trajectory_position_loss = torch.zeros((), device=self.device)
+        trajectory_orientation_loss = torch.zeros((), device=self.device)
+        if self.trajectory_feedback:
+            (
+                trajectory_reconstruction_loss,
+                trajectory_position_loss,
+                trajectory_orientation_loss,
+            ) = self.trajectory_reconstruction_loss(
+                trajectory_reconstructed_targets,
+                trajectory_reference_targets,
+            )
         switch_action_continuity_loss = torch.zeros((), device=self.device)
         if (
             self.mixed_tasks
@@ -1881,6 +2014,8 @@ class SuperMimicAlgorithm:
             motion_parameters = list(
                 chain(self.policy.encoder.parameters(), self.policy.decoder.parameters())
             )
+            if self.policy.trajectory_head is not None:
+                motion_parameters.extend(self.policy.trajectory_head.parameters())
             sparse_parameters = (
                 []
                 if self.policy.sparse_encoder is None
@@ -1951,6 +2086,8 @@ class SuperMimicAlgorithm:
             primary_policy_loss = (
                 -objective.mean()
                 + self.self_imitation_weight * self_imitation_loss
+                + self.trajectory_reconstruction_weight
+                * trajectory_reconstruction_loss
             )
             policy_loss = (
                 primary_policy_loss
@@ -1984,6 +2121,8 @@ class SuperMimicAlgorithm:
             motion_parameters = list(
                 chain(self.policy.encoder.parameters(), self.policy.decoder.parameters())
             )
+            if self.policy.trajectory_head is not None:
+                motion_parameters.extend(self.policy.trajectory_head.parameters())
             gradient_norm = nn.utils.clip_grad_norm_(motion_parameters, 1.0)
             sparse_gradient_norm = (
                 nn.utils.clip_grad_norm_(sparse_parameters, 1.0)
@@ -2221,6 +2360,7 @@ class SuperMimicAlgorithm:
             "teleop_policy_loss": teleop_policy_loss.detach(),
             "alignment_loss": alignment_loss.detach(),
             "sparse_alignment_loss": sparse_alignment_loss.detach(),
+            "trajectory_reconstruction_loss": trajectory_reconstruction_loss.detach(),
             "switch_action_continuity_loss": switch_action_continuity_loss.detach(),
             "self_imitation_loss": self_imitation_loss.detach(),
             "self_imitation_positive_ratio": self_imitation_positive_ratio.detach(),
@@ -2274,6 +2414,7 @@ class SuperMimicAlgorithm:
             "robot_spec": self.robot_spec.to_dict(),
             "mixed_tasks": self.mixed_tasks,
             "sparse_reference_training": self.sparse_reference_training,
+            "trajectory_feedback": self.trajectory_feedback,
             "learned_wrench": self.learned_wrench,
             "wrench_spec": self.wrench_spec,
             "reference_action_skip": bool(
@@ -2416,6 +2557,12 @@ class SuperMimicAlgorithm:
                 "Checkpoint sparse-reference mode does not match the current environment: "
                 f"checkpoint={saved_sparse_training}, "
                 f"current={self.sparse_reference_training}."
+            )
+        saved_trajectory_feedback = bool(state.get("trajectory_feedback", False))
+        if saved_trajectory_feedback != self.trajectory_feedback:
+            raise ValueError(
+                "Checkpoint trajectory-feedback mode does not match this run: "
+                f"checkpoint={saved_trajectory_feedback}, current={self.trajectory_feedback}."
             )
         saved_learned_wrench = bool(state.get("learned_wrench", False))
         if saved_learned_wrench != self.learned_wrench:

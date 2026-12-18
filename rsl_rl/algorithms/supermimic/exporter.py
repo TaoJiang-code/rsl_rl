@@ -32,10 +32,37 @@ class _SuperMimicExportPolicy(nn.Module):
     ) -> torch.Tensor:
         return self.policy.forward_sparse(observation_history, sparse_goal)
 
+    def forward_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.policy.forward_with_tracking_error(
+            observation_history, goal, tracking_error
+        )
+
+    def reconstruct_trajectory(self, goal: torch.Tensor) -> torch.Tensor:
+        return self.policy.reconstruct_trajectory(self.policy.encode_motion(goal))
+
     def forward_teleop(
         self, observation_history: torch.Tensor, teleop_goal: torch.Tensor
     ) -> torch.Tensor:
         return self.policy.forward_teleop(observation_history, teleop_goal)
+
+
+class _SuperMimicTrajectoryExportPolicy(_SuperMimicExportPolicy):
+    """Motion export whose primary entry point requires explicit tracking error."""
+
+    def forward(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.policy.forward_with_tracking_error(
+            observation_history, goal, tracking_error
+        )
 
 
 class _SuperMimicUnifiedOnnxPolicy(nn.Module):
@@ -66,6 +93,57 @@ class _SuperMimicUnifiedOnnxPolicy(nn.Module):
             )
             action = torch.where(selector == 2, teleop_action, action)
         return action
+
+
+class _SuperMimicTrajectoryUnifiedOnnxPolicy(nn.Module):
+    """Multi-interface ONNX graph with explicit motion tracking feedback."""
+
+    def __init__(self, model: _SuperMimicExportPolicy):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        interface_id: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        action = self.model.forward_with_tracking_error(
+            observation_history,
+            goal[..., : self.model.policy.goal_dim],
+            tracking_error,
+        )
+        selector = interface_id.reshape(-1, 1)
+        if self.model.policy.sparse_encoder is not None:
+            sparse_action = self.model.forward_sparse(
+                observation_history,
+                goal[..., : self.model.policy.sparse_goal_dim],
+            )
+            action = torch.where(selector == 1, sparse_action, action)
+        if self.model.policy.teleop_encoder is not None:
+            teleop_action = self.model.forward_teleop(
+                observation_history,
+                goal[..., : self.model.policy.teleop_goal_dim],
+            )
+            action = torch.where(selector == 2, teleop_action, action)
+        return action
+
+
+class _SuperMimicTrajectoryOnnxPolicy(nn.Module):
+    def __init__(self, model: _SuperMimicExportPolicy):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        observation_history: torch.Tensor,
+        goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model.forward_with_tracking_error(
+            observation_history, goal, tracking_error
+        )
 
 
 def export_supermimic_policy(
@@ -116,23 +194,44 @@ def export_supermimic_policy(
         or goal_dim <= 0
     ):
         raise ValueError("Policy does not contain the expected sparse-reference encoder.")
+    has_trajectory_feedback = policy.trajectory_error_dim > 0
+    if has_trajectory_feedback and interface != "motion":
+        raise ValueError(
+            "Trajectory-feedback policies currently export through the motion interface."
+        )
     has_sparse = (
         policy.sparse_encoder is not None
         and policy.sparse_goal_norm is not None
         and policy.sparse_goal_dim > 0
+        and not has_trajectory_feedback
     )
     has_teleop = (
         policy.teleop_encoder is not None
         and policy.teleop_goal_norm is not None
         and policy.teleop_goal_dim > 0
     )
-    model = _SuperMimicExportPolicy(policy, interface=interface).eval()
+    model = (
+        _SuperMimicTrajectoryExportPolicy(policy, interface=interface).eval()
+        if interface == "motion" and has_trajectory_feedback
+        else _SuperMimicExportPolicy(policy, interface=interface).eval()
+    )
     example_history = torch.zeros(1, history_length, robot_spec.observation_dim)
     example_goal = torch.zeros(1, goal_dim)
 
     jit_path = export_dir / jit_filename
     with torch.inference_mode():
-        trace_inputs = {"forward": (example_history, example_goal)}
+        tracking_error = (
+            torch.zeros(1, policy.trajectory_error_dim)
+            if interface == "motion" and has_trajectory_feedback
+            else None
+        )
+        trace_inputs = {
+            "forward": (
+                (example_history, example_goal, tracking_error)
+                if tracking_error is not None
+                else (example_history, example_goal)
+            )
+        }
         preserved_methods: list[str] = []
         if interface == "motion" and has_sparse:
             trace_inputs["forward_sparse"] = (
@@ -146,12 +245,29 @@ def export_supermimic_policy(
                 torch.zeros(1, policy.teleop_goal_dim),
             )
             preserved_methods.append("forward_teleop")
+        if interface == "motion" and has_trajectory_feedback:
+            trace_inputs["forward_with_tracking_error"] = (
+                example_history,
+                torch.zeros(1, policy.goal_dim),
+                torch.zeros(1, policy.trajectory_error_dim),
+            )
+            preserved_methods.append("forward_with_tracking_error")
+            trace_inputs["reconstruct_trajectory"] = (
+                torch.zeros(1, policy.goal_dim),
+            )
+            preserved_methods.append("reconstruct_trajectory")
         traced = torch.jit.trace_module(model, trace_inputs, strict=True)
         traced.eval()
         traced = torch.jit.freeze(traced, preserved_attrs=preserved_methods)
+        if tracking_error is None:
+            traced_action = traced(example_history, example_goal)
+            model_action = model(example_history, example_goal)
+        else:
+            traced_action = traced(example_history, example_goal, tracking_error)
+            model_action = model(example_history, example_goal, tracking_error)
         torch.testing.assert_close(
-            traced(example_history, example_goal),
-            model(example_history, example_goal),
+            traced_action,
+            model_action,
             rtol=1.0e-5,
             atol=1.0e-6,
         )
@@ -171,22 +287,65 @@ def export_supermimic_policy(
                 rtol=1.0e-5,
                 atol=1.0e-6,
             )
+        if interface == "motion" and has_trajectory_feedback:
+            torch.testing.assert_close(
+                traced.forward_with_tracking_error(
+                    example_history, example_goal, tracking_error
+                ),
+                model.forward_with_tracking_error(
+                    example_history, example_goal, tracking_error
+                ),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
+            torch.testing.assert_close(
+                traced.reconstruct_trajectory(example_goal),
+                model.reconstruct_trajectory(example_goal),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
         traced.save(str(jit_path))
 
     onnx_path = export_dir / onnx_filename
     unified_export = interface == "motion" and (has_sparse or has_teleop)
     if unified_export:
-        onnx_model = _SuperMimicUnifiedOnnxPolicy(model).eval()
+        onnx_model = (
+            _SuperMimicTrajectoryUnifiedOnnxPolicy(model).eval()
+            if has_trajectory_feedback
+            else _SuperMimicUnifiedOnnxPolicy(model).eval()
+        )
         onnx_inputs = (
             example_history,
             torch.zeros(1, policy.goal_dim),
             torch.zeros(1, 1, dtype=torch.int64),
+            *(
+                (torch.zeros(1, policy.trajectory_error_dim),)
+                if has_trajectory_feedback
+                else ()
+            ),
         )
-        input_names = ["observation_history", "goal", "interface_id"]
+        input_names = ["observation_history", "goal", "interface_id"] + (
+            ["tracking_error"] if has_trajectory_feedback else []
+        )
         dynamic_axes = {
             "observation_history": {0: "batch"},
             "goal": {0: "batch"},
             "interface_id": {0: "batch"},
+            **({"tracking_error": {0: "batch"}} if has_trajectory_feedback else {}),
+            "action": {0: "batch"},
+        }
+    elif interface == "motion" and has_trajectory_feedback:
+        onnx_model = _SuperMimicTrajectoryOnnxPolicy(model).eval()
+        onnx_inputs = (
+            example_history,
+            example_goal,
+            torch.zeros(1, policy.trajectory_error_dim),
+        )
+        input_names = ["observation_history", "goal", "tracking_error"]
+        dynamic_axes = {
+            "observation_history": {0: "batch"},
+            "goal": {0: "batch"},
+            "tracking_error": {0: "batch"},
             "action": {0: "batch"},
         }
     else:
@@ -210,13 +369,22 @@ def export_supermimic_policy(
     )
 
     metadata = {
-        "format_version": 3 if unified_export else (2 if interface in ("teleop", "sparse") else 1),
+        "format_version": (
+            4
+            if has_trajectory_feedback
+            else (3 if unified_export else (2 if interface in ("teleop", "sparse") else 1))
+        ),
         "interface": "multi" if unified_export else interface,
         "default_interface": interface,
         "inputs": {
             "observation_history": ["batch", history_length, robot_spec.observation_dim],
             "goal": ["batch", policy.goal_dim if unified_export else goal_dim],
             **({"interface_id": ["batch", 1]} if unified_export else {}),
+            **(
+                {"tracking_error": ["batch", policy.trajectory_error_dim]}
+                if has_trajectory_feedback
+                else {}
+            ),
         },
         "outputs": {"action": ["batch", robot_spec.num_joints]},
         "action_semantics": (
@@ -273,7 +441,22 @@ def export_supermimic_policy(
         ),
         "goal_frames": goal_frames,
         "robot_spec": robot_spec.to_dict(),
+        "trajectory_feedback": has_trajectory_feedback,
     }
+    if has_trajectory_feedback:
+        metadata["trajectory_feedback_layout"] = [
+            "per_future_frame_left_wrist_position_error_heading_local:3",
+            "per_future_frame_left_wrist_orientation_error_rotvec:3",
+            "per_future_frame_right_wrist_position_error_heading_local:3",
+            "per_future_frame_right_wrist_orientation_error_rotvec:3",
+            "per_future_frame_left_ankle_position_error_heading_local:3",
+            "per_future_frame_left_ankle_orientation_error_rotvec:3",
+            "per_future_frame_right_ankle_position_error_heading_local:3",
+            "per_future_frame_right_ankle_orientation_error_rotvec:3",
+        ]
+        metadata["trajectory_feedback_frames"] = goal_frames
+        metadata["trajectory_jit_method"] = "forward_with_tracking_error"
+        metadata["trajectory_reconstruction_jit_method"] = "reconstruct_trajectory"
     if unified_export:
         metadata["interfaces"] = {
             "motion": {
