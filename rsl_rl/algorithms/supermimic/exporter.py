@@ -516,13 +516,13 @@ def export_supermimic_policy(
     if has_trajectory_feedback:
         metadata["trajectory_feedback_layout"] = [
             "per_future_frame_left_wrist_position_error_heading_local:3",
-            "per_future_frame_left_wrist_orientation_error_6d:6",
+            "per_future_frame_left_wrist_orientation_relative_6d_zero_centered:6",
             "per_future_frame_right_wrist_position_error_heading_local:3",
-            "per_future_frame_right_wrist_orientation_error_6d:6",
+            "per_future_frame_right_wrist_orientation_relative_6d_zero_centered:6",
             "per_future_frame_left_ankle_position_error_heading_local:3",
-            "per_future_frame_left_ankle_orientation_error_6d:6",
+            "per_future_frame_left_ankle_orientation_relative_6d_zero_centered:6",
             "per_future_frame_right_ankle_position_error_heading_local:3",
-            "per_future_frame_right_ankle_orientation_error_6d:6",
+            "per_future_frame_right_ankle_orientation_relative_6d_zero_centered:6",
         ]
         metadata["trajectory_feedback_frames"] = goal_frames
         metadata["trajectory_jit_method"] = "forward_with_tracking_error"

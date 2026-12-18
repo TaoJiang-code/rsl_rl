@@ -464,7 +464,17 @@ class SuperMimicMDP:
         measured_p = measured_p.unsqueeze(-3)
         measured_r = measured_r.unsqueeze(-4)
         position_error = target_p - measured_p
-        orientation_error = mat_to_6d(target_r) - mat_to_6d(measured_r)
+        relative_rotation = mat33_mul(
+            measured_r.transpose(-1, -2), target_r
+        )
+        identity_6d = mat_to_6d(
+            torch.eye(
+                3,
+                dtype=relative_rotation.dtype,
+                device=relative_rotation.device,
+            )
+        )
+        orientation_error = mat_to_6d(relative_rotation) - identity_6d
         limb_errors = torch.cat(
             (position_error[..., 1:, :], orientation_error[..., 2:, :]), dim=-1
         ).flatten(-2)
