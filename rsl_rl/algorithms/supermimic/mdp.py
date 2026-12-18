@@ -20,7 +20,7 @@ from .rotations import (
 
 CONTROL_DT = 0.02
 SPARSE_TRAJECTORY_FRAME_DIM = 51
-SPARSE_TRAJECTORY_ERROR_FRAME_DIM = 33
+SPARSE_TRAJECTORY_ERROR_FRAME_DIM = 36
 
 
 @dataclass(frozen=True)
@@ -464,17 +464,11 @@ class SuperMimicMDP:
         measured_p = measured_p.unsqueeze(-3)
         measured_r = measured_r.unsqueeze(-4)
         position_error = target_p - measured_p
-        orientation_error = so3_log(
-            mat33_mul(measured_r.transpose(-1, -2), target_r)
-        )
-        pelvis_error = torch.cat(
-            (position_error[..., 0, :], orientation_error[..., 0, :]), dim=-1
-        )
-        torso_error = orientation_error[..., 1, :]
+        orientation_error = mat_to_6d(target_r) - mat_to_6d(measured_r)
         limb_errors = torch.cat(
             (position_error[..., 1:, :], orientation_error[..., 2:, :]), dim=-1
         ).flatten(-2)
-        return torch.cat((pelvis_error, torso_error, limb_errors), dim=-1).flatten(-2)
+        return limb_errors.flatten(-2)
 
     def teleop_goal(
         self,
