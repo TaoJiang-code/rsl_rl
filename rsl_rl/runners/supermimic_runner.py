@@ -430,7 +430,7 @@ class SuperMimicRunner:
         if self.algorithm.trajectory_feedback:
             print(
                 "[INFO] SuperMimic trajectory feedback: 32-D latent -> "
-                f"{self.mdp.trajectory_frames}x4x9 trajectory head; decoder receives "
+                f"{self.mdp.trajectory_frames}x51 sparse trajectory head; decoder receives "
                 f"{self.mdp.trajectory_error_dim}-D direct FK error. Real and imagined "
                 "states recompute all future-frame errors at every control step."
             )

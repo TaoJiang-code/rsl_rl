@@ -19,6 +19,8 @@ from .rotations import (
 )
 
 CONTROL_DT = 0.02
+SPARSE_TRAJECTORY_FRAME_DIM = 51
+SPARSE_TRAJECTORY_ERROR_FRAME_DIM = 33
 
 
 @dataclass(frozen=True)
@@ -277,9 +279,19 @@ class SuperMimicMDP:
                 "SuperMimic trajectory-head bodies are not tracked: "
                 f"{sorted(missing_trajectory_bodies)}."
             )
-        if trajectory_body_names and len(trajectory_body_names) != 4:
+        if trajectory_body_names and len(trajectory_body_names) != 6:
             raise ValueError(
-                "SuperMimic trajectory feedback requires left/right wrists and ankles."
+                "SuperMimic trajectory feedback requires ordered pelvis, torso, "
+                "left/right wrists, and left/right ankles."
+            )
+        sparse_reference_body_names = tuple(
+            getattr(motion.cfg, "sparse_reference_body_names", ())
+        )
+        if trajectory_body_names and tuple(trajectory_body_names) != (
+            sparse_reference_body_names
+        ):
+            raise ValueError(
+                "Trajectory body order must exactly match sparse_reference_body_names."
             )
         if bool(trajectory_body_names) != (int(trajectory_frames) > 0):
             raise ValueError(
@@ -289,11 +301,20 @@ class SuperMimicMDP:
             tracked_body_names.index(name) for name in trajectory_body_names
         )
         self.trajectory_frames = int(trajectory_frames)
-        self.trajectory_target_dim = self.trajectory_frames * len(
-            self.trajectory_body_ids
-        ) * 9
+        self.trajectory_target_dim = (
+            self.robot_spec.sparse_goal_dim if self.trajectory_frames else 0
+        )
+        expected_trajectory_target_dim = (
+            self.trajectory_frames * SPARSE_TRAJECTORY_FRAME_DIM
+        )
+        if self.trajectory_target_dim != expected_trajectory_target_dim:
+            raise ValueError(
+                "Trajectory feedback requires a 51-D sparse reference per frame; "
+                f"got {self.trajectory_target_dim} values for "
+                f"{self.trajectory_frames} frames."
+            )
         self.trajectory_error_dim = (
-            self.trajectory_frames * len(self.trajectory_body_ids) * 6
+            self.trajectory_frames * SPARSE_TRAJECTORY_ERROR_FRAME_DIM
         )
         missing = set(end_effector_body_names).difference(tracked_body_names)
         if missing:
@@ -359,54 +380,86 @@ class SuperMimicMDP:
         return self.motion.sparse_goal(frame)
 
     def trajectory_targets(self, frame: torch.Tensor) -> torch.Tensor:
-        """Return K wrist/ankle poses in the current reference-root heading frame."""
+        """Return the K-frame 51-D pelvis/torso/wrist/ankle sparse reference."""
         if not self.trajectory_body_ids:
             return frame.new_empty(frame.shape + (0,), dtype=torch.float32)
-        future = self.motion.future_frames(frame, self.trajectory_frames)
-        current_root_p = self.motion.body_pos_w[frame, 0]
-        current_root_r = quat_to_mat(self.motion.body_quat_w[frame, 0])
-        heading_t = yaw_mat(current_root_r).transpose(-1, -2)
-        ids = self.trajectory_body_ids
-        target_p = self.motion.body_pos_w[future][..., ids, :]
-        target_r = quat_to_mat(self.motion.body_quat_w[future][..., ids, :])
-        target_p = mat33_vec(
-            heading_t[:, None, None],
-            target_p - current_root_p[:, None, None],
+        targets = self.sparse_goal(frame)
+        if targets.shape[-1] != self.trajectory_target_dim:
+            raise RuntimeError(
+                f"Sparse trajectory target has {targets.shape[-1]} values, expected "
+                f"{self.trajectory_target_dim}."
+            )
+        return targets
+
+    def trajectory_components(
+        self, values: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Split 51-D sparse frames into five positions and six rotations."""
+        expected = self.trajectory_frames * SPARSE_TRAJECTORY_FRAME_DIM
+        if values.shape[-1] != expected:
+            raise ValueError(
+                f"Sparse trajectory has {values.shape[-1]} values, expected {expected}."
+            )
+        frames = values.reshape(
+            values.shape[:-1]
+            + (self.trajectory_frames, SPARSE_TRAJECTORY_FRAME_DIM)
         )
-        target_r = mat33_mul(heading_t[:, None, None], target_r)
-        return torch.cat((target_p, mat_to_6d(target_r)), dim=-1).flatten(-3)
+        positions = torch.stack(
+            (
+                frames[..., 0:3],
+                frames[..., 15:18],
+                frames[..., 24:27],
+                frames[..., 33:36],
+                frames[..., 42:45],
+            ),
+            dim=-2,
+        )
+        rotations = sixd_to_mat(
+            torch.stack(
+                (
+                    frames[..., 3:9],
+                    frames[..., 9:15],
+                    frames[..., 18:24],
+                    frames[..., 27:33],
+                    frames[..., 36:42],
+                    frames[..., 45:51],
+                ),
+                dim=-2,
+            )
+        )
+        return positions, rotations
 
     def measured_trajectory_poses(self, state) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run FK and express measured wrist/ankle poses in the robot heading frame."""
+        """Run FK and express measured sparse poses in the robot heading frame."""
         if not self.trajectory_body_ids:
             raise RuntimeError("Trajectory feedback is not configured for this task.")
         p, rotation, v, w, q, qd = state
         body_p, body_r, _, _ = self.kinematics.forward(p, rotation, v, w, q, qd)
         ids = self.trajectory_body_ids
         heading_t = yaw_mat(rotation).transpose(-1, -2)
-        measured_p = mat33_vec(
+        body_p = mat33_vec(
             heading_t.unsqueeze(-3), body_p[..., ids, :] - p.unsqueeze(-2)
         )
-        measured_r = mat33_mul(heading_t.unsqueeze(-3), body_r[..., ids, :, :])
-        return measured_p, measured_r
+        body_r = mat33_mul(heading_t.unsqueeze(-3), body_r[..., ids, :, :])
+        measured_positions = torch.stack(
+            (
+                body_p[..., 0, :],
+                body_p[..., 2, :],
+                body_p[..., 3, :],
+                body_p[..., 4, :],
+                body_p[..., 5, :],
+            ),
+            dim=-2,
+        )
+        return measured_positions, body_r
 
     def trajectory_tracking_error(
         self,
         state,
         targets: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute K-frame target-minus-current wrist/ankle pose errors."""
-        body_count = len(self.trajectory_body_ids)
-        expected = self.trajectory_frames * body_count * 9
-        if targets.shape[-1] != expected:
-            raise ValueError(
-                f"Trajectory target has {targets.shape[-1]} values, expected {expected}."
-            )
-        targets = targets.reshape(
-            targets.shape[:-1] + (self.trajectory_frames, body_count, 9)
-        )
-        target_p = targets[..., :3]
-        target_r = sixd_to_mat(targets[..., 3:9])
+        """Compute K-frame target-minus-current sparse-pose errors."""
+        target_p, target_r = self.trajectory_components(targets)
         measured_p, measured_r = self.measured_trajectory_poses(state)
         measured_p = measured_p.unsqueeze(-3)
         measured_r = measured_r.unsqueeze(-4)
@@ -414,7 +467,14 @@ class SuperMimicMDP:
         orientation_error = so3_log(
             mat33_mul(measured_r.transpose(-1, -2), target_r)
         )
-        return torch.cat((position_error, orientation_error), dim=-1).flatten(-3)
+        pelvis_error = torch.cat(
+            (position_error[..., 0, :], orientation_error[..., 0, :]), dim=-1
+        )
+        torso_error = orientation_error[..., 1, :]
+        limb_errors = torch.cat(
+            (position_error[..., 1:, :], orientation_error[..., 2:, :]), dim=-1
+        ).flatten(-2)
+        return torch.cat((pelvis_error, torso_error, limb_errors), dim=-1).flatten(-2)
 
     def teleop_goal(
         self,

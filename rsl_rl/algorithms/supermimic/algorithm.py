@@ -19,7 +19,7 @@ from .mdp import (
 )
 from .networks import Critic, Policy, RunningNorm, WorldModel, WrenchController
 from . import networks
-from .rotations import mat33_mul, rot_angle_sq, sixd_to_mat
+from .rotations import mat33_mul, rot_angle_sq
 
 
 class SuperMimicAlgorithm:
@@ -107,6 +107,10 @@ class SuperMimicAlgorithm:
         if self.trajectory_feedback != bool(self.mdp.trajectory_target_dim):
             raise ValueError(
                 "SuperMimic environment and algorithm disagree about trajectory feedback."
+            )
+        if self.trajectory_feedback and self.robot_spec.sparse_goal_dim <= 0:
+            raise ValueError(
+                "Trajectory feedback requires the 510-D sparse reference interface."
             )
         self.structured_world_model = bool(cfg.get("structured_world_model", False))
         self.self_imitation_weight = float(cfg.get("self_imitation_weight", 0.0))
@@ -752,17 +756,11 @@ class SuperMimicAlgorithm:
         reconstructed: torch.Tensor,
         target: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        body_count = len(self.mdp.trajectory_body_ids)
-        shape = reconstructed.shape[:-1] + (
-            self.mdp.trajectory_frames,
-            body_count,
-            9,
+        predicted_position, predicted_rotation = self.mdp.trajectory_components(
+            reconstructed
         )
-        reconstructed = reconstructed.reshape(shape)
-        target = target.reshape(shape)
-        position_loss = (reconstructed[..., :3] - target[..., :3]).square().mean()
-        predicted_rotation = sixd_to_mat(reconstructed[..., 3:9])
-        target_rotation = sixd_to_mat(target[..., 3:9])
+        target_position, target_rotation = self.mdp.trajectory_components(target)
+        position_loss = (predicted_position - target_position).square().mean()
         rotation_loss = rot_angle_sq(predicted_rotation, target_rotation).mean()
         return position_loss + rotation_loss, position_loss, rotation_loss
 
@@ -1889,6 +1887,26 @@ class SuperMimicAlgorithm:
             ) = self.trajectory_reconstruction_loss(
                 trajectory_reconstructed_targets,
                 trajectory_reference_targets,
+            )
+            sparse_reconstructed_targets = self.policy.reconstruct_trajectory(
+                self.policy.encode_sparse(self.mdp.sparse_goal(start["f"]))
+            )
+            (
+                sparse_trajectory_loss,
+                sparse_trajectory_position_loss,
+                sparse_trajectory_orientation_loss,
+            ) = self.trajectory_reconstruction_loss(
+                sparse_reconstructed_targets,
+                trajectory_reference_targets,
+            )
+            trajectory_reconstruction_loss = 0.5 * (
+                trajectory_reconstruction_loss + sparse_trajectory_loss
+            )
+            trajectory_position_loss = 0.5 * (
+                trajectory_position_loss + sparse_trajectory_position_loss
+            )
+            trajectory_orientation_loss = 0.5 * (
+                trajectory_orientation_loss + sparse_trajectory_orientation_loss
             )
         switch_action_continuity_loss = torch.zeros((), device=self.device)
         if (

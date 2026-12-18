@@ -297,6 +297,7 @@ class Policy(nn.Module):
         self.goal_dim = goal_dim
         self.action_dim = action_dim
         self.history_length = history_length
+        self.latent_dim = latent_dim
         self.teleop_goal_dim = teleop_goal_dim
         self.sparse_goal_dim = sparse_goal_dim
         self.observation_error_dim = int(observation_error_dim)
@@ -463,6 +464,33 @@ class Policy(nn.Module):
         )
         return self._apply_reference_action_skip(
             residual, goal, self.motion_reference_action_offset
+        )
+
+    def forward_latent_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        latent: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode a system-provided motion latent with explicit geometric feedback."""
+        return self._decode(observation_history, latent, tracking_error)
+
+    def forward_sparse_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        sparse_goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use the sparse encoder directly; the trajectory head is not re-encoded."""
+        if self.motion_reference_action_offset >= 0:
+            raise RuntimeError(
+                "Sparse-reference inference is incompatible with reference-action skip "
+                "because the sparse goal has no joint-position reference."
+            )
+        return self._decode(
+            observation_history,
+            self.encode_sparse(sparse_goal),
+            tracking_error,
         )
 
     def forward(self, observation_history: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:

@@ -32,6 +32,26 @@ class _SuperMimicExportPolicy(nn.Module):
     ) -> torch.Tensor:
         return self.policy.forward_sparse(observation_history, sparse_goal)
 
+    def forward_sparse_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        sparse_goal: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.policy.forward_sparse_with_tracking_error(
+            observation_history, sparse_goal, tracking_error
+        )
+
+    def forward_latent_with_tracking_error(
+        self,
+        observation_history: torch.Tensor,
+        latent: torch.Tensor,
+        tracking_error: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.policy.forward_latent_with_tracking_error(
+            observation_history, latent, tracking_error
+        )
+
     def forward_with_tracking_error(
         self,
         observation_history: torch.Tensor,
@@ -44,6 +64,9 @@ class _SuperMimicExportPolicy(nn.Module):
 
     def reconstruct_trajectory(self, goal: torch.Tensor) -> torch.Tensor:
         return self.policy.reconstruct_trajectory(self.policy.encode_motion(goal))
+
+    def reconstruct_sparse_from_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        return self.policy.reconstruct_trajectory(latent)
 
     def forward_teleop(
         self, observation_history: torch.Tensor, teleop_goal: torch.Tensor
@@ -116,9 +139,10 @@ class _SuperMimicTrajectoryUnifiedOnnxPolicy(nn.Module):
         )
         selector = interface_id.reshape(-1, 1)
         if self.model.policy.sparse_encoder is not None:
-            sparse_action = self.model.forward_sparse(
+            sparse_action = self.model.forward_sparse_with_tracking_error(
                 observation_history,
                 goal[..., : self.model.policy.sparse_goal_dim],
+                tracking_error,
             )
             action = torch.where(selector == 1, sparse_action, action)
         if self.model.policy.teleop_encoder is not None:
@@ -203,7 +227,6 @@ def export_supermimic_policy(
         policy.sparse_encoder is not None
         and policy.sparse_goal_norm is not None
         and policy.sparse_goal_dim > 0
-        and not has_trajectory_feedback
     )
     has_teleop = (
         policy.teleop_encoder is not None
@@ -234,11 +257,19 @@ def export_supermimic_policy(
         }
         preserved_methods: list[str] = []
         if interface == "motion" and has_sparse:
-            trace_inputs["forward_sparse"] = (
-                example_history,
-                torch.zeros(1, policy.sparse_goal_dim),
-            )
-            preserved_methods.append("forward_sparse")
+            if has_trajectory_feedback:
+                trace_inputs["forward_sparse_with_tracking_error"] = (
+                    example_history,
+                    torch.zeros(1, policy.sparse_goal_dim),
+                    torch.zeros(1, policy.trajectory_error_dim),
+                )
+                preserved_methods.append("forward_sparse_with_tracking_error")
+            else:
+                trace_inputs["forward_sparse"] = (
+                    example_history,
+                    torch.zeros(1, policy.sparse_goal_dim),
+                )
+                preserved_methods.append("forward_sparse")
         if interface == "motion" and has_teleop:
             trace_inputs["forward_teleop"] = (
                 example_history,
@@ -256,6 +287,16 @@ def export_supermimic_policy(
                 torch.zeros(1, policy.goal_dim),
             )
             preserved_methods.append("reconstruct_trajectory")
+            trace_inputs["reconstruct_sparse_from_latent"] = (
+                torch.zeros(1, policy.latent_dim),
+            )
+            preserved_methods.append("reconstruct_sparse_from_latent")
+            trace_inputs["forward_latent_with_tracking_error"] = (
+                example_history,
+                torch.zeros(1, policy.latent_dim),
+                torch.zeros(1, policy.trajectory_error_dim),
+            )
+            preserved_methods.append("forward_latent_with_tracking_error")
         traced = torch.jit.trace_module(model, trace_inputs, strict=True)
         traced.eval()
         traced = torch.jit.freeze(traced, preserved_attrs=preserved_methods)
@@ -273,12 +314,24 @@ def export_supermimic_policy(
         )
         if interface == "motion" and has_sparse:
             sparse_goal = torch.zeros(1, policy.sparse_goal_dim)
-            torch.testing.assert_close(
-                traced.forward_sparse(example_history, sparse_goal),
-                model.forward_sparse(example_history, sparse_goal),
-                rtol=1.0e-5,
-                atol=1.0e-6,
-            )
+            if has_trajectory_feedback:
+                torch.testing.assert_close(
+                    traced.forward_sparse_with_tracking_error(
+                        example_history, sparse_goal, tracking_error
+                    ),
+                    model.forward_sparse_with_tracking_error(
+                        example_history, sparse_goal, tracking_error
+                    ),
+                    rtol=1.0e-5,
+                    atol=1.0e-6,
+                )
+            else:
+                torch.testing.assert_close(
+                    traced.forward_sparse(example_history, sparse_goal),
+                    model.forward_sparse(example_history, sparse_goal),
+                    rtol=1.0e-5,
+                    atol=1.0e-6,
+                )
         if interface == "motion" and has_teleop:
             teleop_goal = torch.zeros(1, policy.teleop_goal_dim)
             torch.testing.assert_close(
@@ -301,6 +354,23 @@ def export_supermimic_policy(
             torch.testing.assert_close(
                 traced.reconstruct_trajectory(example_goal),
                 model.reconstruct_trajectory(example_goal),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
+            latent = torch.zeros(1, policy.latent_dim)
+            torch.testing.assert_close(
+                traced.reconstruct_sparse_from_latent(latent),
+                model.reconstruct_sparse_from_latent(latent),
+                rtol=1.0e-5,
+                atol=1.0e-6,
+            )
+            torch.testing.assert_close(
+                traced.forward_latent_with_tracking_error(
+                    example_history, latent, tracking_error
+                ),
+                model.forward_latent_with_tracking_error(
+                    example_history, latent, tracking_error
+                ),
                 rtol=1.0e-5,
                 atol=1.0e-6,
             )
@@ -445,6 +515,9 @@ def export_supermimic_policy(
     }
     if has_trajectory_feedback:
         metadata["trajectory_feedback_layout"] = [
+            "per_future_frame_pelvis_position_error_heading_local:3",
+            "per_future_frame_pelvis_orientation_error_rotvec:3",
+            "per_future_frame_torso_orientation_error_rotvec:3",
             "per_future_frame_left_wrist_position_error_heading_local:3",
             "per_future_frame_left_wrist_orientation_error_rotvec:3",
             "per_future_frame_right_wrist_position_error_heading_local:3",
@@ -457,6 +530,10 @@ def export_supermimic_policy(
         metadata["trajectory_feedback_frames"] = goal_frames
         metadata["trajectory_jit_method"] = "forward_with_tracking_error"
         metadata["trajectory_reconstruction_jit_method"] = "reconstruct_trajectory"
+        metadata["latent_trajectory_reconstruction_jit_method"] = (
+            "reconstruct_sparse_from_latent"
+        )
+        metadata["latent_control_jit_method"] = "forward_latent_with_tracking_error"
     if unified_export:
         metadata["interfaces"] = {
             "motion": {
@@ -468,7 +545,11 @@ def export_supermimic_policy(
                 {
                     "sparse": {
                         "id": 1,
-                        "jit_method": "forward_sparse",
+                        "jit_method": (
+                            "forward_sparse_with_tracking_error"
+                            if has_trajectory_feedback
+                            else "forward_sparse"
+                        ),
                         "goal_dim": policy.sparse_goal_dim,
                         "goal_frames": goal_frames,
                         "goal_frame_dim": policy.sparse_goal_dim // goal_frames,
