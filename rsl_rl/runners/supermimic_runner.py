@@ -32,6 +32,7 @@ _TENSORBOARD_TAGS = {
     "alignment_loss": "Loss/alignment_loss",
     "sparse_alignment_loss": "Loss/sparse_alignment_loss",
     "trajectory_reconstruction_loss": "Loss/trajectory_reconstruction_loss",
+    "trajectory_cycle_consistency_loss": "Loss/trajectory_cycle_consistency_loss",
     "switch_action_continuity_loss": "Loss/switch_action_continuity_loss",
     "motion_critic_loss": "Loss/motion_critic_loss",
     "velocity_critic_loss": "Loss/velocity_critic_loss",
@@ -753,7 +754,10 @@ class SuperMimicRunner:
         if self.robot_spec.auxiliary_control_dim:
             columns += ["wrench_assistance_ratio"]
         if self.algorithm.trajectory_feedback:
-            columns += ["trajectory_reconstruction_loss"]
+            columns += [
+                "trajectory_reconstruction_loss",
+                "trajectory_cycle_consistency_loss",
+            ]
         if self.mixed_tasks:
             columns[5:5] = [
                 "training_stage", "velocity_warmup_completed",
@@ -819,6 +823,9 @@ class SuperMimicRunner:
             row["trajectory_reconstruction_loss"] = aggregate[
                 "trajectory_reconstruction_loss"
             ]
+            row["trajectory_cycle_consistency_loss"] = aggregate[
+                "trajectory_cycle_consistency_loss"
+            ]
         self.algorithm.maybe_trigger_policy_learning_rate_decay(
             iteration, row["normalized_return"]
         )
@@ -883,10 +890,17 @@ class SuperMimicRunner:
             if self.robot_spec.sparse_goal_dim
             else ""
         )
+        trajectory_text = (
+            f"traj {row['trajectory_reconstruction_loss']:.4f} "
+            f"cycle {row['trajectory_cycle_consistency_loss']:.4f} "
+            if self.algorithm.trajectory_feedback
+            else ""
+        )
         print(
             f"it {iteration} | {row['wall_h']:.3f} h | wm {row['world_model_loss']:.4f} "
             f"e8 {row['world_model_error_8']:.4f} | {stage_text}"
             f"{sparse_text}"
+            f"{trajectory_text}"
             f"pi {row['policy_loss']:.3f} "
             f"v {row['critic_loss']:.4f} imag_r {row['imagined_reward']:.3f} "
             f"surv {row['imagined_survival']:.3f} | sim_r {row['sim_reward']:.3f} "
@@ -955,6 +969,7 @@ class SuperMimicRunner:
                 "alignment_loss",
                 "sparse_alignment_loss",
                 "trajectory_reconstruction_loss",
+                "trajectory_cycle_consistency_loss",
                 "switch_action_continuity_loss",
                 "critic_loss",
                 "motion_critic_loss",

@@ -71,6 +71,13 @@ class SuperMimicAlgorithm:
         self.trajectory_reconstruction_weight = float(
             cfg.get("trajectory_reconstruction_weight", 1.0)
         )
+        self.trajectory_cycle_consistency_weight = float(
+            cfg.get("trajectory_cycle_consistency_weight", 0.0)
+        )
+        if self.trajectory_cycle_consistency_weight < 0.0:
+            raise ValueError(
+                "trajectory_cycle_consistency_weight must be non-negative."
+            )
         self.trajectory_reconstructed_target_probability = float(
             cfg.get("trajectory_reconstructed_target_probability", 0.5)
         )
@@ -1648,10 +1655,12 @@ class SuperMimicAlgorithm:
         goal = initial_goal
         trajectory_reference_targets = None
         trajectory_reconstructed_targets = None
+        trajectory_full_latent = None
         if self.trajectory_feedback:
             trajectory_reference_targets = self.mdp.trajectory_targets(frame)
+            trajectory_full_latent = self.policy.encode_motion(initial_goal)
             trajectory_reconstructed_targets = self.policy.reconstruct_trajectory(
-                self.policy.encode_motion(initial_goal)
+                trajectory_full_latent
             )
         initial_teleop_goal = None
         teleop_goal = None
@@ -1879,6 +1888,7 @@ class SuperMimicAlgorithm:
         trajectory_reconstruction_loss = torch.zeros((), device=self.device)
         trajectory_position_loss = torch.zeros((), device=self.device)
         trajectory_orientation_loss = torch.zeros((), device=self.device)
+        trajectory_cycle_consistency_loss = torch.zeros((), device=self.device)
         if self.trajectory_feedback:
             (
                 trajectory_reconstruction_loss,
@@ -1888,8 +1898,11 @@ class SuperMimicAlgorithm:
                 trajectory_reconstructed_targets,
                 trajectory_reference_targets,
             )
+            trajectory_sparse_latent = self.policy.encode_sparse(
+                self.mdp.sparse_goal(start["f"])
+            )
             sparse_reconstructed_targets = self.policy.reconstruct_trajectory(
-                self.policy.encode_sparse(self.mdp.sparse_goal(start["f"]))
+                trajectory_sparse_latent
             )
             (
                 sparse_trajectory_loss,
@@ -1907,6 +1920,21 @@ class SuperMimicAlgorithm:
             )
             trajectory_orientation_loss = 0.5 * (
                 trajectory_orientation_loss + sparse_trajectory_orientation_loss
+            )
+            full_cycle_latent = self.policy.encode_sparse(
+                trajectory_reconstructed_targets
+            )
+            sparse_cycle_latent = self.policy.encode_sparse(
+                sparse_reconstructed_targets
+            )
+            full_cycle_loss = (
+                full_cycle_latent - trajectory_full_latent.detach()
+            ).square().mean()
+            sparse_cycle_loss = (
+                sparse_cycle_latent - trajectory_sparse_latent.detach()
+            ).square().mean()
+            trajectory_cycle_consistency_loss = 0.5 * (
+                full_cycle_loss + sparse_cycle_loss
             )
         switch_action_continuity_loss = torch.zeros((), device=self.device)
         if (
@@ -2106,6 +2134,8 @@ class SuperMimicAlgorithm:
                 + self.self_imitation_weight * self_imitation_loss
                 + self.trajectory_reconstruction_weight
                 * trajectory_reconstruction_loss
+                + self.trajectory_cycle_consistency_weight
+                * trajectory_cycle_consistency_loss
             )
             policy_loss = (
                 primary_policy_loss
@@ -2379,6 +2409,7 @@ class SuperMimicAlgorithm:
             "alignment_loss": alignment_loss.detach(),
             "sparse_alignment_loss": sparse_alignment_loss.detach(),
             "trajectory_reconstruction_loss": trajectory_reconstruction_loss.detach(),
+            "trajectory_cycle_consistency_loss": trajectory_cycle_consistency_loss.detach(),
             "switch_action_continuity_loss": switch_action_continuity_loss.detach(),
             "self_imitation_loss": self_imitation_loss.detach(),
             "self_imitation_positive_ratio": self_imitation_positive_ratio.detach(),
