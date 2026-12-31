@@ -204,6 +204,7 @@ class SuperMimicRunner:
             actuator_delay_groups=actuator_delay_groups,
             observation_error_dim=self.motion.keypoint_error_dim,
             sparse_goal_dim=self.motion.sparse_reference_dim,
+            contact_goal_dim=self.motion.contact_reference_dim,
             auxiliary_control_dim=int(self.unwrapped.supermimic_wrench.shape[-1]),
         )
         if self.action_term.action_dim != self.robot_spec.num_joints:

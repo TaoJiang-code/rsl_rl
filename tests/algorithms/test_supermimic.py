@@ -59,6 +59,143 @@ def add_tracking_transition(replay, transition):
     replay.add({**metadata, **transition})
 
 
+def test_contact_encoders_use_separate_32d_latents_and_receive_gradients():
+    spec = SuperMimicRobotSpec(29, 14, contact_goal_dim=11)
+    assert spec.goal_dim(10) == 741
+    assert SuperMimicRobotSpec.from_dict(spec.to_dict()) == spec
+    assert G1_ROBOT_SPEC.goal_dim(10) == 730
+    policy = Policy(99, 741, 29, contact_goal_dim=11)
+    history = torch.randn(3, 10, 99)
+    goal = torch.randn(3, 741)
+    goal[:, -1] = 1
+    assert policy.encode_motion(goal).shape == (3, 32)
+    assert policy.encode_contact(goal[:, 730:]).shape == (3, 32)
+    assert policy.decoder[0].in_features == 990 + 32 + 32
+    changed = goal.clone()
+    changed[:, 730:] = 0
+    torch.testing.assert_close(policy.encode_motion(goal), policy.encode_motion(changed))
+    action = policy(history, goal)
+    assert action.shape == (3, 29)
+    action.square().mean().backward()
+    for encoder in (policy.encoder, policy.contact_encoder):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in encoder.parameters())
+
+
+def test_contact_missing_annotations_are_masked_and_trace_stays_dynamic():
+    policy = Policy(99, 741, 29, contact_goal_dim=11).eval()
+    with torch.no_grad():
+        policy.contact_encoder[-1].bias.fill_(0.3)
+    contacts = torch.zeros(2, 11)
+    contacts[1, -1] = 1
+    latent = policy.encode_contact(contacts)
+    assert torch.count_nonzero(latent[0]) == 0
+    assert torch.count_nonzero(latent[1]) > 0
+    policy.contact_goal_norm.update(contacts, contacts[:, -1] > 0.5)
+    assert policy.contact_goal_norm.mean[-1] > 0.99
+    model = _SuperMimicExportPolicy(policy).eval()
+    with torch.inference_mode():
+        traced = torch.jit.trace(model, (torch.zeros(1, 10, 99), torch.zeros(1, 741)))
+        history = torch.randn(2, 10, 99)
+        goal = torch.randn(2, 741)
+        goal[:, -1] = torch.tensor([0., 1.])
+        torch.testing.assert_close(traced(history, goal), model(history, goal))
+
+
+def test_contact_annotation_loading_and_next_event_countdown():
+    # Extract the data-only methods to test them without launching Isaac Sim.
+    import ast
+    import math
+    import numpy as np
+
+    commands = Path(__file__).resolve().parents[3] / (
+        "source/GlushLab/GlushLab/tasks/manager_based/supermimic/mdp/commands.py"
+    )
+    tree = ast.parse(commands.read_text(encoding="utf-8"))
+    command = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                   and node.name == "SuperMimicMotionCommand")
+    methods = []
+    for node in command.body:
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_load_contact_features", "_next_contact_features", "contact_goal",
+        ):
+            node.decorator_list = []
+            methods.append(node)
+    namespace = {
+        "np": np, "torch": torch, "Path": Path, "math": math,
+        "quat_to_matrix": quat_to_mat,
+        # Test rotations are pure yaw, so extracting heading is the identity.
+        "yaw_matrix": lambda matrix: matrix,
+    }
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(commands), "exec"), namespace)
+
+    class Payload(dict):
+        @property
+        def files(self):
+            return list(self)
+
+    load = namespace["_load_contact_features"]
+    assert load(Payload(), Path("missing.npz"), 3) is None
+    length = 40
+    mask = np.zeros((length, 2, 2), dtype=bool)
+    events = np.full(mask.shape, -1, dtype=np.int32)
+    points = np.full(mask.shape + (3,), np.nan, dtype=np.float32)
+    for start, stop, foot, event, point in (
+        (0, 5, 1, 0, [2, 3, 1]),
+        (20, 25, 1, 1, [2, 4, 1]),
+        (30, 35, 1, 2, [2, 5, 1]),
+        (12, 18, 0, 3, [3, 3, 1]),
+    ):
+        mask[start:stop, foot, 1] = True
+        events[start:stop, foot, 1] = event
+        points[start:stop, foot, 1] = point
+    # A gap inside event 1 must not become a new event; moving points use onset pose.
+    mask[21, 1, 1] = False
+    points[22:25, 1, 1] = [9, 9, 9]
+    payload = Payload(
+        contact_body_names=np.array(["right_ankle_roll_link", "left_ankle_roll_link"]),
+        contact_mask=mask, contact_event_id=events, contact_points_object_w=points,
+    )
+    raw = load(payload, Path("contacts.npz"), length)
+    features = namespace["_next_contact_features"](raw, 50.)
+    np.testing.assert_allclose(features[0, 0], [2, 4, 1, .4, 1])
+    np.testing.assert_allclose(features[1, 0], [2, 4, 1, .38, 1])
+    np.testing.assert_allclose(features[0, 1], [3, 3, 1, .24, 1])
+    np.testing.assert_allclose(features[20, 0], [2, 5, 1, .2, 1])
+    np.testing.assert_allclose(features[21, 0], [2, 5, 1, .18, 1])
+    assert not features[12:, 1].any()
+    assert not features[30:].any()
+    trimmed = namespace["_next_contact_features"](raw[:20], 50.)
+    assert not trimmed[:, 0].any()
+    payload["contact_mask"] = np.zeros_like(mask)
+    empty = load(payload, Path("known_empty.npz"), length)
+    assert not namespace["_next_contact_features"](empty, 50.).any()
+    payload.pop("contact_event_id")
+    try:
+        load(payload, Path("broken.npz"), length)
+    except ValueError as error:
+        assert "incomplete contact annotations" in str(error)
+    else:
+        raise AssertionError("Partial annotations must not silently become missing annotations")
+
+    motion = SimpleNamespace(
+        contact_frame_ids=torch.cat((torch.arange(1, length + 1), torch.tensor([0]))),
+        contact_features=torch.cat((torch.zeros(1, 2, 5), torch.from_numpy(features))),
+    )
+    rotation = torch.tensor([2.0 ** -0.5, 0, 0, 2.0 ** -0.5])
+    def gather(key, ids):
+        if key == "body_pos_w":
+            return torch.tensor([2., 3., 1.]).expand(len(ids), 1, 3)
+        return rotation.expand(len(ids), 1, 4)
+    motion.gather_command_motion = gather
+    goal = namespace["contact_goal"](motion, torch.tensor([0, 39, 40]), 10)
+    assert goal.shape == (3, 11)
+    torch.testing.assert_close(goal[0], torch.tensor([1., 0., 0., .4, 0., -1., 0., .24, 1., 1., 1.]), atol=1e-6, rtol=1e-6)
+    # Annotated clip end != missing annotations. No wrapping to another clip.
+    assert goal[1, -1] == 1 and torch.count_nonzero(goal[1, :-1]) == 0
+    assert torch.count_nonzero(goal[2]) == 0
+    torch.testing.assert_close(goal, namespace["contact_goal"](motion, torch.tensor([0, 39, 40]), 1))
+
+
 def test_state_and_rotation_round_trip():
     rotation_vector = torch.randn(32, 3) * 0.3
     rotation = so3_exp(rotation_vector)

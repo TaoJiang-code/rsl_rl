@@ -291,6 +291,9 @@ class Policy(nn.Module):
         trajectory_target_dim: int = 0,
         trajectory_error_dim: int = 0,
         trajectory_head_hidden_dims: tuple[int, ...] = (256, 256),
+        contact_goal_dim: int = 0,
+        contact_latent_dim: int = 32,
+        contact_encoder_hidden_dims: tuple[int, ...] = (256, 128),
     ):
         super().__init__()
         self.obs_dim = obs_dim
@@ -298,6 +301,15 @@ class Policy(nn.Module):
         self.action_dim = action_dim
         self.history_length = history_length
         self.latent_dim = latent_dim
+        self.contact_goal_dim = int(contact_goal_dim)
+        self.contact_latent_dim = int(contact_latent_dim) if self.contact_goal_dim else 0
+        self.reference_goal_dim = goal_dim - self.contact_goal_dim
+        if self.contact_goal_dim < 0 or self.reference_goal_dim <= 0 or latent_dim <= 0:
+            raise ValueError("Invalid motion/contact encoder dimensions")
+        if self.contact_goal_dim and (self.contact_goal_dim < 2 or self.contact_latent_dim <= 0):
+            raise ValueError("Contact encoder needs features, an availability flag and a positive latent dimension")
+        if self.contact_goal_dim and (teleop_goal_dim or sparse_goal_dim or trajectory_target_dim):
+            raise ValueError("Contact encoding currently supports the full-reference terrain policy only")
         self.teleop_goal_dim = teleop_goal_dim
         self.sparse_goal_dim = sparse_goal_dim
         self.observation_error_dim = int(observation_error_dim)
@@ -330,7 +342,12 @@ class Policy(nn.Module):
                 "reference_default_joint_position", default_joint_position.clone()
             )
             self.register_buffer("reference_action_scale", action_scale.clone())
-        self.encoder = mlp(goal_dim, [2048, 1024, 512, 256], latent_dim)
+        self.encoder = mlp(self.reference_goal_dim, [2048, 1024, 512, 256], latent_dim)
+        self.contact_encoder = (
+            mlp(self.contact_goal_dim, list(contact_encoder_hidden_dims), self.contact_latent_dim)
+            if self.contact_goal_dim else None
+        )
+        self.contact_goal_norm = RunningNorm(self.contact_goal_dim) if self.contact_goal_dim else None
         self.teleop_encoder = (
             None
             if teleop_goal_dim is None
@@ -355,7 +372,7 @@ class Policy(nn.Module):
             + self.observation_error_dim
         )
         self.decoder = mlp(
-            latent_dim + decoder_observation_dim + self.trajectory_error_dim,
+            latent_dim + self.contact_latent_dim + decoder_observation_dim + self.trajectory_error_dim,
             [2048, 1024, 512, 256],
             action_dim,
         )
@@ -363,7 +380,7 @@ class Policy(nn.Module):
             self.decoder[-1].weight.mul_(0.01)
             self.decoder[-1].bias.zero_()
         self.obs_norm = RunningNorm(obs_dim)
-        self.goal_norm = RunningNorm(goal_dim)
+        self.goal_norm = RunningNorm(self.reference_goal_dim)
         self.teleop_goal_norm = (
             None if teleop_goal_dim is None else RunningNorm(teleop_goal_dim)
         )
@@ -381,6 +398,7 @@ class Policy(nn.Module):
         observation_history: torch.Tensor,
         latent: torch.Tensor,
         tracking_error: torch.Tensor | None = None,
+        contact_latent: torch.Tensor | None = None,
     ) -> torch.Tensor:
         observation = self.obs_norm(observation_history)
         if self.observation_error_dim:
@@ -394,7 +412,12 @@ class Policy(nn.Module):
             )
         else:
             observation = observation.flatten(-2)
-        values = [latent, observation]
+        values = [latent]
+        if self.contact_goal_dim:
+            if contact_latent is None:
+                raise ValueError("Contact-conditioned decoder requires a contact latent")
+            values.append(contact_latent)
+        values.append(observation)
         if self.trajectory_error_dim:
             if tracking_error is None:
                 raise ValueError(
@@ -422,7 +445,15 @@ class Policy(nn.Module):
         ) / self.reference_action_scale
 
     def encode_motion(self, goal: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(run_mlp(self.encoder, self.goal_norm(goal)))
+        return torch.tanh(run_mlp(self.encoder, self.goal_norm(goal[..., :self.reference_goal_dim])))
+
+    def encode_contact(self, contact_goal: torch.Tensor) -> torch.Tensor:
+        if self.contact_encoder is None or self.contact_goal_norm is None:
+            raise RuntimeError("This policy has no contact encoder")
+        # Missing annotation contributes exactly zero, despite normalizer/MLP biases.
+        available = (contact_goal[..., -1:] > 0.5).to(contact_goal.dtype)
+        latent = torch.tanh(run_mlp(self.contact_encoder, self.contact_goal_norm(contact_goal)))
+        return latent * available
 
     def encode_teleop(self, teleop_goal: torch.Tensor) -> torch.Tensor:
         if self.teleop_encoder is None or self.teleop_goal_norm is None:
@@ -498,7 +529,11 @@ class Policy(nn.Module):
             raise RuntimeError(
                 "Trajectory-feedback policy requires forward_with_tracking_error()."
             )
-        residual = self._decode(observation_history, self.encode_motion(goal))
+        contact_latent = (
+            self.encode_contact(goal[..., self.reference_goal_dim:])
+            if self.contact_goal_dim else None
+        )
+        residual = self._decode(observation_history, self.encode_motion(goal), contact_latent=contact_latent)
         return self._apply_reference_action_skip(
             residual, goal, self.motion_reference_action_offset
         )

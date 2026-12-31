@@ -200,6 +200,8 @@ def export_supermimic_policy(
     actual = (policy.obs_dim, policy.goal_dim, policy.action_dim)
     if actual != expected:
         raise ValueError(f"Policy dimensions {actual} do not match robot spec dimensions {expected}.")
+    if policy.contact_goal_dim != robot_spec.contact_goal_dim:
+        raise ValueError("Policy and robot spec use different contact goal dimensions.")
     if policy.observation_error_dim != robot_spec.observation_error_dim:
         raise ValueError(
             "Policy and robot spec use different observation error dimensions: "
@@ -513,6 +515,30 @@ def export_supermimic_policy(
         "robot_spec": robot_spec.to_dict(),
         "trajectory_feedback": has_trajectory_feedback,
     }
+    if policy.contact_goal_dim:
+        metadata["format_version"] = 6
+        metadata["contact_conditioning"] = {
+            "reference_goal_offset": 0,
+            "reference_goal_dim": policy.reference_goal_dim,
+            "contact_goal_offset": policy.reference_goal_dim,
+            "contact_goal_dim": policy.contact_goal_dim,
+            "reference_latent_dim": policy.latent_dim,
+            "contact_latent_dim": policy.contact_latent_dim,
+            "fusion": "concatenate_reference_contact_history",
+            "event_selection": "per_foot_next_event_start_strictly_after_current_frame",
+            "event_boundary": "same_clip_only_no_wrap_no_horizon_limit",
+            "coordinate_frame": "current_reference_pelvis_heading",
+            "foot_order": ["left_ankle_roll_link", "right_ankle_roll_link"],
+            "layout": [
+                "left_surface_contact_position_at_event_start:3", "left_time_to_contact_seconds:1",
+                "right_surface_contact_position_at_event_start:3", "right_time_to_contact_seconds:1",
+                "left_valid:1", "right_valid:1", "annotation_available:1",
+            ],
+            "time_to_contact": "(event_start_frame-current_frame)/motion_fps",
+            "no_future_event": "zero_position_time_and_foot_validity",
+            "missing_annotation": "zero_contact_latent",
+        }
+        metadata["goal_layout"].append("trailing_contact_block:see_contact_conditioning")
     if has_trajectory_feedback:
         metadata["trajectory_feedback_layout"] = [
             "per_future_frame_left_wrist_position_error_heading_local:3",

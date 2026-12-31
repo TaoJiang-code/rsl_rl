@@ -159,6 +159,10 @@ class SuperMimicAlgorithm:
             goal_dim,
             self.robot_spec.num_joints,
             self.history_length,
+            latent_dim=int(cfg.get("reference_latent_dim", 32)),
+            contact_goal_dim=self.robot_spec.contact_goal_dim,
+            contact_latent_dim=int(cfg.get("contact_latent_dim", 32)),
+            contact_encoder_hidden_dims=tuple(cfg.get("contact_encoder_hidden_dims", (256, 128))),
             teleop_goal_dim=teleop_goal_dim,
             sparse_goal_dim=(
                 self.robot_spec.sparse_goal_dim
@@ -528,10 +532,13 @@ class SuperMimicAlgorithm:
                 raise ValueError("Mixed SuperMimic normalizers require teleop goal and task mask.")
             motion = ~teleop_task.bool()
             if not self.in_velocity_warmup:
-                self.policy.goal_norm.update(goal, motion)
+                self.policy.goal_norm.update(goal[..., :self.policy.reference_goal_dim], motion)
             self.policy.teleop_goal_norm.update(teleop_goal, teleop_task)
         elif not self.sparse_reference_training:
-            self.policy.goal_norm.update(goal)
+            self.policy.goal_norm.update(goal[..., :self.policy.reference_goal_dim])
+        if self.policy.contact_goal_norm is not None:
+            contact_goal = goal[..., self.policy.reference_goal_dim:]
+            self.policy.contact_goal_norm.update(contact_goal, contact_goal[..., -1] > 0.5)
         if self.policy.sparse_goal_norm is not None:
             if sparse_goal is None:
                 raise ValueError("Sparse-reference normalizer requires a sparse goal.")
@@ -2062,6 +2069,8 @@ class SuperMimicAlgorithm:
             )
             if self.policy.trajectory_head is not None:
                 motion_parameters.extend(self.policy.trajectory_head.parameters())
+            if self.policy.contact_encoder is not None:
+                motion_parameters.extend(self.policy.contact_encoder.parameters())
             sparse_parameters = (
                 []
                 if self.policy.sparse_encoder is None
@@ -2171,6 +2180,8 @@ class SuperMimicAlgorithm:
             )
             if self.policy.trajectory_head is not None:
                 motion_parameters.extend(self.policy.trajectory_head.parameters())
+            if self.policy.contact_encoder is not None:
+                motion_parameters.extend(self.policy.contact_encoder.parameters())
             gradient_norm = nn.utils.clip_grad_norm_(motion_parameters, 1.0)
             sparse_gradient_norm = (
                 nn.utils.clip_grad_norm_(sparse_parameters, 1.0)

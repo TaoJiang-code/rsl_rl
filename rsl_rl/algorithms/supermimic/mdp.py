@@ -34,6 +34,7 @@ class SuperMimicRobotSpec:
     observation_error_dim: int = 0
     sparse_goal_dim: int = 0
     auxiliary_control_dim: int = 0
+    contact_goal_dim: int = 0
 
     def __post_init__(self) -> None:
         if self.num_joints <= 0:
@@ -48,6 +49,8 @@ class SuperMimicRobotSpec:
             raise ValueError("SuperMimic sparse goal dimension must be non-negative.")
         if self.auxiliary_control_dim < 0:
             raise ValueError("SuperMimic auxiliary control dimension must be non-negative.")
+        if self.contact_goal_dim < 0:
+            raise ValueError("SuperMimic contact goal dimension must be non-negative.")
 
     @property
     def state_dim(self) -> int:
@@ -87,7 +90,7 @@ class SuperMimicRobotSpec:
         return self.num_joints + 3 * self.num_tracked_bodies + 9 + self.context_dim
 
     def goal_dim(self, goal_frames: int) -> int:
-        return self.goal_step_dim * goal_frames
+        return self.goal_step_dim * goal_frames + self.contact_goal_dim
 
     def teleop_goal_dim(self, goal_frames: int) -> int:
         return 3 + 2 * self.num_joints * goal_frames
@@ -107,6 +110,8 @@ class SuperMimicRobotSpec:
             value["sparse_goal_dim"] = self.sparse_goal_dim
         if self.auxiliary_control_dim:
             value["auxiliary_control_dim"] = self.auxiliary_control_dim
+        if self.contact_goal_dim:
+            value["contact_goal_dim"] = self.contact_goal_dim
         return value
 
     @classmethod
@@ -121,6 +126,7 @@ class SuperMimicRobotSpec:
             observation_error_dim=int(value.get("observation_error_dim", 0)),
             sparse_goal_dim=int(value.get("sparse_goal_dim", 0)),
             auxiliary_control_dim=int(value.get("auxiliary_control_dim", 0)),
+            contact_goal_dim=int(value.get("contact_goal_dim", 0)),
         )
 
 
